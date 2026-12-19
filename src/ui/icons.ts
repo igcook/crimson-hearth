@@ -1,353 +1,214 @@
-import type { EnemyType, SpellId, TowerType, VillageBuildingType } from '../types';
+/**
+ * Inline SVG icon set for the HUD, radial menus, overlays and tooltips.
+ * Every icon uses `currentColor` so CSS controls its tint and glow.
+ * Unknown icon names fall back to a safe default (`blood`) instead of undefined.
+ */
 
-export const ICONS = {
-  blood: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <path d="M12 2C12 2 4.5 10 4.5 15a7.5 7.5 0 0 0 15 0C19.5 10 12 2 12 2Z" fill="#9e0a26" stroke="#ffd66b" stroke-width="1.5" stroke-linejoin="round"/>
-    <path d="M12 4.8C12 4.8 7 10.8 7 14.8a5 5 0 0 0 10 0C17 10.8 12 4.8 12 4.8Z" fill="#ff1e46"/>
-    <path d="M12 7.2c1.2 1.8 3.2 4.7 3.2 7.4 0 1.8-1 3.3-2.5 3.9" stroke="#ff7a92" stroke-width="1.2" stroke-linecap="round" opacity="0.7"/>
-    <path d="M9.1 14.6a3.1 3.1 0 0 0 2.7 3" stroke="#fff0f3" stroke-width="1.5" stroke-linecap="round"/>
-  </svg>`,
+type IconName =
+  | 'blood'
+  | 'gate'
+  | 'pause'
+  | 'play'
+  | 'speed'
+  | 'speed2'
+  | 'sound'
+  | 'mute'
+  | 'map'
+  | 'restart'
+  | 'spire'
+  | 'cauldron'
+  | 'obelisk'
+  | 'beam'
+  | 'tesla'
+  | 'ballista'
+  | 'furnace'
+  | 'mist'
+  | 'swoop'
+  | 'nova'
+  | 'bloodmoon'
+  | 'winery'
+  | 'apothecary'
+  | 'belfry'
+  | 'militia'
+  | 'torchbearer'
+  | 'knight'
+  | 'witch_hunter'
+  | 'crossbowman'
+  | 'zealot'
+  | 'cleric'
+  | 'paladin'
+  | 'battering_ram'
+  | 'inquisitor'
+  | 'up'
+  | 'branchA'
+  | 'branchB'
+  | 'sell'
+  | 'target'
+  | 'lock'
+  | 'lock_open'
+  | 'check'
+  | 'coin'
+  | 'skull'
+  | 'clock'
+  | 'shield'
+  | 'swords'
+  | 'heart'
+  | 'close'
+  | 'trophy'
+  | 'bats'
+  | 'range'
+  | 'execute'
+  | 'impale'
+  | 'moon'
+  | 'tree'
+  | 'star'
+  | 'essence'
+  | 'sliders'
+  | 'music'
+  | 'settings'
+  | 'flame'
+  | 'bolt'
+  | 'crown'
+  | 'info'
+  | 'arrow_right'
+  | 'arrow_left'
+  | 'reset'
+  | 'save';
 
-  gate: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <path d="M3 20V8.2L12 3l9 5.2V20H3Z" fill="#1d1a2c" stroke="#c9a24d" stroke-width="1.5" stroke-linejoin="round"/>
-    <path d="M5 19V9.3L12 5.2l7 4.1V19H5Z" fill="#2e2a42"/>
-    <path d="M8.5 20v-6.6a3.5 3.5 0 0 1 7 0V20" fill="#5e3020" stroke="#ffd66b" stroke-width="1.4"/>
-    <path d="M12 10v10M9.3 15.2h5.4" stroke="#241512" stroke-width="1.1"/>
-    <circle cx="6.8" cy="11.2" r="1.2" fill="#ffb85c"/>
-    <circle cx="17.2" cy="11.2" r="1.2" fill="#ffb85c"/>
-    <path d="M12 2.4l1.1 1.7-1.1 1.4-1.1-1.4L12 2.4Z" fill="#ff1e46"/>
-  </svg>`,
-
-  pause: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <rect x="6" y="4.5" width="4.5" height="15" rx="0.8" fill="currentColor"/>
-    <rect x="13.5" y="4.5" width="4.5" height="15" rx="0.8" fill="currentColor"/>
-  </svg>`,
-
-  play: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <polygon points="6,4 20.5,12 6,20" fill="currentColor" stroke="currentColor" stroke-width="1" stroke-linejoin="round"/>
-  </svg>`,
-
-  fast: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <polygon points="2.5,5 12,12 2.5,19" fill="currentColor"/>
-    <polygon points="11.5,5 21,12 11.5,19" fill="currentColor"/>
-  </svg>`,
-
-  soundOn: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <polygon points="11,5 6,9 2.5,9 2.5,15 6,15 11,19" fill="currentColor" stroke="none"/>
-    <path d="M15.2 8.6a5 5 0 0 1 0 6.8"/>
-    <path d="M18.6 5.4a9.2 9.2 0 0 1 0 13.2"/>
-  </svg>`,
-
-  soundOff: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <polygon points="11,5 6,9 2.5,9 2.5,15 6,15 11,19" fill="currentColor" stroke="none"/>
-    <line x1="21.5" y1="8.5" x2="15.5" y2="15.5"/>
-    <line x1="15.5" y1="8.5" x2="21.5" y2="15.5"/>
-  </svg>`,
-
-  map: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
-    <polygon points="3,6 9,3.2 15,6 21,3.2 21,18 15,20.8 9,18 3,20.8" fill="rgba(201,162,77,0.12)"/>
-    <line x1="9" y1="3.2" x2="9" y2="18"/>
-    <line x1="15" y1="6" x2="15" y2="20.8"/>
-    <circle cx="6.2" cy="12.5" r="1" fill="#ff5e78" stroke="none"/>
-    <circle cx="17.8" cy="10.2" r="1" fill="#ffd66b" stroke="none"/>
-  </svg>`,
-
-  restart: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <path d="M3.5 12a8.5 8.5 0 1 0 2.7-6.2L3.5 8.5"/>
-    <polyline points="3.5,3.5 3.5,8.5 8.5,8.5"/>
-  </svg>`,
-
-  upgrade: `<svg viewBox="0 0 24 24" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <polygon points="12,3 20,12 16,12 16,20.5 8,20.5 8,12 4,12" fill="rgba(255,214,107,0.22)" stroke="#ffd66b" stroke-width="1.7"/>
-    <polyline points="8.5,10.5 12,6.8 15.5,10.5" stroke="#fff6db" stroke-width="1.5"/>
-    <line x1="12" y1="12.5" x2="12" y2="18" stroke="#ffd66b" stroke-width="1.6"/>
-  </svg>`,
-
-  target: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <circle cx="12" cy="12" r="7.5" stroke="#ffd66b" stroke-width="1.6"/>
-    <circle cx="12" cy="12" r="4" stroke="#ff5e78" stroke-width="1.1" stroke-dasharray="2 2"/>
-    <circle cx="12" cy="12" r="2" fill="#ff1e46"/>
-    <path d="M12 2v4M12 18v4M2 12h4M18 12h4" stroke="#ffd66b" stroke-width="1.8" stroke-linecap="round"/>
-  </svg>`,
-
-  sell: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <polygon points="12,2.5 20.5,7.3 20.5,16.7 12,21.5 3.5,16.7 3.5,7.3" fill="#4f161f" stroke="#ff855e" stroke-width="1.6" stroke-linejoin="round"/>
-    <polygon points="12,5.5 17.5,8.6 17.5,15.4 12,18.5 6.5,15.4 6.5,8.6" fill="#2b0c14"/>
-    <path d="M12 7.5v9M14.5 9.8c0-1.1-1.1-1.6-2.5-1.6s-2.5.6-2.5 1.6c0 1.2 1.1 1.6 2.5 2s2.5.8 2.5 2c0 1.1-1.1 1.8-2.5 1.8s-2.5-.6-2.5-1.8" stroke="#ffd66b" stroke-width="1.5" stroke-linecap="round"/>
-  </svg>`,
-
-  damage: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <path d="M18.5 3.5L20.5 5.5 10.5 15.5 8.5 13.5 18.5 3.5Z" fill="#ff5e78" stroke="#ffd66b" stroke-width="1.3" stroke-linejoin="round"/>
-    <path d="M6.5 11.5L12.5 17.5" stroke="#ffd66b" stroke-width="2" stroke-linecap="round"/>
-    <path d="M8.5 15.5L4.5 19.5" stroke="#c9a24d" stroke-width="2.2" stroke-linecap="round"/>
-    <circle cx="4.3" cy="19.7" r="1.2" fill="#ffd66b"/>
-  </svg>`,
-
-  range: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <circle cx="12" cy="12" r="9" stroke="#78b8ff" stroke-width="1.4" stroke-dasharray="3 2"/>
-    <circle cx="12" cy="12" r="5" stroke="#cfe6ff" stroke-width="1.4"/>
-    <circle cx="12" cy="12" r="2" fill="#ffd66b"/>
-  </svg>`,
-
-  speed: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <polygon points="13.5,2.5 5,13.5 11.2,13.5 9.8,21.5 19,10.2 12.6,10.2" fill="#ffd66b" stroke="#fff3cf" stroke-width="1" stroke-linejoin="round"/>
-  </svg>`,
-
-  skull: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <path d="M12 3C7.6 3 4.5 6 4.5 10c0 2.5 1.2 4.5 3 5.7V19a1.5 1.5 0 0 0 1.5 1.5h6a1.5 1.5 0 0 0 1.5-1.5v-3.3c1.8-1.2 3-3.2 3-5.7 0-4-3.1-7-7.5-7Z" fill="#e5d9c5" stroke="#4a403a" stroke-width="1.3"/>
-    <ellipse cx="9.2" cy="10.8" rx="1.9" ry="2.2" fill="#18121e"/>
-    <ellipse cx="14.8" cy="10.8" rx="1.9" ry="2.2" fill="#18121e"/>
-    <path d="M12 12.8l-1.1 2h2.2L12 12.8Z" fill="#18121e"/>
-    <path d="M9.8 17.5v2.5M12 17.5v2.5M14.2 17.5v2.5" stroke="#4a403a" stroke-width="1.1"/>
-  </svg>`,
-
-  crown: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <path d="M3 18L4.5 7l4.8 4.4L12 4.5l2.7 6.9L19.5 7 21 18H3Z" fill="#e5b140" stroke="#fff2b2" stroke-width="1.4" stroke-linejoin="round"/>
-    <rect x="4" y="18" width="16" height="2.8" rx="0.6" fill="#9e0a26" stroke="#ffd66b" stroke-width="1.1"/>
-    <circle cx="12" cy="14" r="1.6" fill="#ff1e46" stroke="#fff2b2" stroke-width="0.9"/>
-    <circle cx="7.4" cy="14.5" r="1" fill="#fff2b2"/>
-    <circle cx="16.6" cy="14.5" r="1" fill="#fff2b2"/>
-  </svg>`,
-
-  shield: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <path d="M12 2.5L20 5.8v5.9c0 4.9-3.4 8.5-8 9.8-4.6-1.3-8-4.9-8-9.8V5.8L12 2.5Z" fill="#46536b" stroke="#dbe6f6" stroke-width="1.5" stroke-linejoin="round"/>
-    <path d="M12 5.2l5.6 2.3v4.2c0 3.4-2.2 6-5.6 7.1V5.2Z" fill="#6f809d" opacity="0.6"/>
-  </svg>`,
-
-  spark: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <path d="M12 2.2l2.3 7.1 7.5.4-5.9 4.7 2 7.4L12 17.6 6.1 21.8l2-7.4-5.9-4.7 7.5-.4L12 2.2Z" fill="#ffd66b" stroke="#fff4cc" stroke-width="1"/>
-  </svg>`,
-
-  crest: `<svg viewBox="0 0 120 64" fill="none" aria-hidden="true">
-    <path d="M12 36C28 22 44 18 60 18s32 4 48 18c-14-2-24 2-32 10-7-5-11-6-16-6s-9 1-16 6c-8-8-18-12-32-10Z" fill="#1d1323" stroke="#c9a24d" stroke-width="1.8" stroke-linejoin="round"/>
-    <path d="M22 33c10-6 21-9 30-9M98 33c-10-6-21-9-30-9" stroke="#ff3858" stroke-width="1.2" opacity="0.7" stroke-linecap="round"/>
-    <path d="M60 4l13 24-13 28-13-28L60 4Z" fill="#2a1122" stroke="#ffd66b" stroke-width="1.8" stroke-linejoin="round"/>
-    <path d="M60 10l8.5 18L60 47l-8.5-19L60 10Z" fill="#ff1e46"/>
-    <path d="M60 14l4.5 13L60 40l-4.5-13L60 14Z" fill="#ff8ea4" opacity="0.65"/>
-    <circle cx="60" cy="28" r="3" fill="#fff4d4"/>
-    <path d="M40 50l10-4M80 50l-10-4" stroke="#c9a24d" stroke-width="1.4" stroke-linecap="round"/>
-    <circle cx="38" cy="50.5" r="2" fill="#ffd66b"/>
-    <circle cx="82" cy="50.5" r="2" fill="#ffd66b"/>
-  </svg>`,
+const PATHS: Record<IconName, string> = {
+  blood:
+    '<path d="M12 2.4c3.3 4.7 6.5 7.6 6.5 12a6.5 6.5 0 0 1-13 0c0-4.4 3.2-7.3 6.5-12z" fill="currentColor"/><path d="M9.2 13.4c.1 2 1.3 3.3 3 3.7" fill="none" stroke="rgba(255,255,255,.55)" stroke-width="1.5" stroke-linecap="round"/>',
+  gate:
+    '<path d="M3 21V7.5L6.2 5l3.2 2.5V10h5.2V7.5L17.8 5 21 7.5V21h-5.4v-5.2a3.6 3.6 0 0 0-7.2 0V21H3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M3 12.2h5.4M15.6 12.2H21M8.4 17.1v3.9M15.6 17.1v3.9" stroke="currentColor" stroke-width="1.4"/><circle cx="12" cy="3.4" r="1.1" fill="currentColor"/>',
+  pause: '<rect x="6" y="4.5" width="4.2" height="15" rx="1" fill="currentColor"/><rect x="13.8" y="4.5" width="4.2" height="15" rx="1" fill="currentColor"/>',
+  play: '<path d="M7 4.6 19.4 12 7 19.4V4.6z" fill="currentColor"/>',
+  speed: '<path d="M4.5 5.2 12.2 12l-7.7 6.8V5.2z" fill="currentColor"/><path d="M12.8 5.2 20.5 12l-7.7 6.8V5.2z" fill="currentColor"/>',
+  speed2:
+    '<path d="M2.6 6 9 12l-6.4 6V6z" fill="currentColor"/><path d="M9.2 6 15.6 12l-6.4 6V6z" fill="currentColor"/><path d="M15.8 6 22.2 12l-6.4 6V6z" fill="currentColor"/>',
+  sound:
+    '<path d="M3.5 9.2h3.6L11.8 5v14l-4.7-4.2H3.5V9.2z" fill="currentColor"/><path d="M15 8.6a4.8 4.8 0 0 1 0 6.8M17.8 6a8.6 8.6 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  mute:
+    '<path d="M3.5 9.2h3.6L11.8 5v14l-4.7-4.2H3.5V9.2z" fill="currentColor"/><path d="m15.2 9.2 5.6 5.6M20.8 9.2l-5.6 5.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+  map: '<path d="M3 6.2 8.6 4l6.8 2.4L21 4.2v13.6L15.4 20l-6.8-2.4L3 19.8V6.2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8.6 4v13.6M15.4 6.4V20" stroke="currentColor" stroke-width="1.5"/>',
+  restart:
+    '<path d="M19.2 12a7.2 7.2 0 1 1-2.3-5.3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M18.2 3.6v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+  spire:
+    '<path d="M12 2.2 15 6.6 12 21 9 6.6 12 2.2z" fill="currentColor"/><path d="M5.6 12.8 7.4 15.4 6.4 20.4 4.6 16.4 5.6 12.8zM18.4 12.8 17.4 16.4 15.6 20.4 14.6 15.4 16.6 13.4 18.4 12.8z" fill="currentColor" opacity=".7"/><path d="M4 21h16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  cauldron:
+    '<path d="M4 10.4h16c0 4.4-2.4 7.4-6 8.1V21h-4v-2.5c-3.6-.7-6-3.7-6-8.1z" fill="currentColor"/><path d="M5.2 10.4c0-1 .8-1.8 1.8-1.8M17 8.6c1 0 1.8.8 1.8 1.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="9.4" cy="5.2" r="1.5" fill="currentColor" opacity=".8"/><circle cx="13.4" cy="3.8" r="1.1" fill="currentColor" opacity=".65"/><circle cx="15.8" cy="6.2" r=".9" fill="currentColor" opacity=".8"/>',
+  obelisk:
+    '<path d="M12 2.4 15.4 6 12 9.6 8.6 6 12 2.4z" fill="currentColor"/><path d="M12 10.6 15.8 14 12 17.4 8.2 14 12 10.6z" fill="currentColor" opacity=".8"/><path d="M12 18.4 16 21.2H8l4-2.8z" fill="currentColor" opacity=".65"/>',
+  /* ---- New towers ---- */
+  beam:
+    '<path d="M12 2.4 16.6 7.2 12 12 7.4 7.2 12 2.4z" fill="currentColor"/><path d="M12 5 13.8 7.2 12 9.4 10.2 7.2 12 5z" fill="#0c0b12" opacity=".55"/><path d="M3.2 7.2h2.6M18.2 7.2h2.6M4.8 3.6l1.9 1.9M19.2 3.6l-1.9 1.9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M12 12.6v6.6M9.2 14.6 12 19.4l2.8-4.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.6 21.6h8.8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>',
+  tesla:
+    '<path d="M13.4 1.8 7.2 9.6h3.6l-1 4.2 6.4-8.2h-3.8l1-3.8z" fill="currentColor"/><path d="M4.8 12.4c1.8 1.4 12.6 1.4 14.4 0M3.4 16c2.2 1.7 15 1.7 17.2 0M5 19.6c1.8 1.4 12.2 1.4 14 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  ballista:
+    '<path d="M12 1.8 15.4 6.2h-2.5V20.6h-1.8V6.2H8.6L12 1.8z" fill="currentColor"/><path d="M2.8 8.2c1.6 5 4.6 9 9.2 12.4 4.6-3.4 7.6-7.4 9.2-12.4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M2.8 8.2 6 6.6M21.2 8.2 18 6.6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>',
+  furnace:
+    '<path d="M12 1.4c.6 1.9 3 3.2 3 5.6 0 1.3-.8 2.4-2 2.9v1.3h-2V9.9c-1.2-.5-2-1.6-2-2.9 0-2.4 2.4-3.7 3-5.6z" fill="currentColor"/><path d="M4.6 10.4h14.8v8.4L17.6 21H6.4l-1.8-1.8v-8.8zm4.4 10.6h6v-3.4a3 3 0 0 0-6 0V21z" fill="currentColor" fill-rule="evenodd"/><path d="M7.2 21v1.6M16.8 21v1.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  mist:
+    '<path d="M4 8.2c2-1.6 3.6-.3 5.4 0s3.2-1.4 5.2-.3c1.7.9 3 .5 5.4-.3M3.5 12.4c2.2-1.6 3.8-.2 5.8.1 2 .3 3.3-1.4 5.4-.2 1.6.9 3.4.6 5.8-.2M5 16.6c1.8-1.4 3.2-.3 4.8 0 1.8.3 3.1-1.2 4.8-.1 1.4.9 2.8.6 4.6-.1" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="7" cy="3.8" r="1.1" fill="currentColor" opacity=".7"/><circle cx="12.5" cy="3.2" r="1.4" fill="currentColor" opacity=".8"/>',
+  swoop:
+    '<path d="M3.2 17.4C7 8.8 15.4 5.2 21.6 6.2c-3.5 1.4-6 3.7-7.6 6.6 2.5-1.5 4.8-2 6.8-1.8-3.6 3.6-8.6 5.2-13.8 3.8 1-1 2.6-1.4 4.6-1.3-2.8 1.6-5.6 2.8-8.4 3.9z" fill="currentColor"/><path d="M5.2 20.2c4.4-1.2 8.6-1.8 13-1.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" opacity=".7"/>',
+  nova:
+    '<path d="M12 1.6 13.8 8.2 18.6 4.2 15.8 9.6 22.4 12 15.8 14.4 18.6 19.8 13.8 15.8 12 22.4 10.2 15.8 5.4 19.8 8.2 14.4 1.6 12 8.2 9.6 5.4 4.2 10.2 8.2 12 1.6z" fill="currentColor"/><circle cx="12" cy="12" r="2.4" fill="#0c0b12" opacity=".6"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/>',
+  bloodmoon:
+    '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" fill="currentColor"/><path d="M19.2 1.6l.7 1.7 1.7.7-1.7.7-.7 1.7-.7-1.7-1.7-.7 1.7-.7.7-1.7z" fill="currentColor" opacity=".85"/>',
+  winery:
+    '<path d="M8 3.5h8l-1 5.1c2 1.2 3.4 3.2 3.4 5.7 0 3.7-2.8 6.2-6.4 6.2s-6.4-2.5-6.4-6.2c0-2.5 1.4-4.5 3.4-5.7l-1-5.1z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M7.4 14.6h9.2c-.3 3-2.2 4.6-4.6 4.6s-4.3-1.6-4.6-4.6z" fill="currentColor"/><path d="M12 8.8V4" stroke="currentColor" stroke-width="1.5"/>',
+  apothecary:
+    '<path d="M9.6 3h4.8M10.4 3v5.4L5.6 17.2A2.8 2.8 0 0 0 8.1 21.2h7.8a2.8 2.8 0 0 0 2.5-4L13.6 8.4V3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.2 15.2h7.6l1.4 2.6c.5 1-.2 2.2-1.3 2.2H8.1c-1.1 0-1.8-1.2-1.3-2.2l1.4-2.6z" fill="currentColor" opacity=".8"/><circle cx="11" cy="13" r="1" fill="currentColor"/><circle cx="13.6" cy="11.8" r=".7" fill="currentColor"/>',
+  belfry:
+    '<path d="M12 2.2 15.2 6v2.4c1.2.7 2 2 2 3.4V15l1.4 2.2H5.4L6.8 15v-3.2c0-1.4.8-2.7 2-3.4V6L12 2.2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M9.8 14.8c.2 1.6 1 2.6 2.2 3 1.2-.4 2-1.4 2.2-3H9.8z" fill="currentColor"/><path d="M8.4 19.4h7.2M7 21.6h10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="12" cy="18.6" r=".9" fill="currentColor"/>',
+  militia:
+    '<path d="M12 8.8V21M9 8.8V5.4M12 8.8V4.8M15 8.8V5.4M8.2 9.2h7.6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="14" r="2.5" fill="currentColor" opacity=".85"/>',
+  torchbearer:
+    '<path d="M12 2.6c1 2.2 3.2 3.3 3.2 6a3.2 3.2 0 0 1-6.4 0c0-1.4.7-2.3 1.4-3.2.4 1 1 1.5 1.5 1.7-.3-1.6-.2-3 .3-4.5z" fill="currentColor"/><path d="M10.6 11.8h2.8L12.6 21h-1.2l-.8-9.2z" fill="currentColor" opacity=".82"/><path d="M8.6 21h6.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  knight:
+    '<path d="M12 2.4 19 5v6.2c0 4.6-2.8 8.1-7 10.3-4.2-2.2-7-5.7-7-10.3V5l7-2.6z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M12 6v9M8.6 9.2h6.8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+  witch_hunter:
+    '<path d="M12 2.6c1 2.4 2.4 4.4 2.8 6.8h3.8l-2.8 2.8 1 9.6h-9.6l1-9.6-2.8-2.8h3.8C8.6 7 10.8 5 12 2.6z" fill="currentColor"/><path d="M9.6 10.2h4.8" stroke="#0c0b12" stroke-width="1.1"/><circle cx="12" cy="11.3" r="1.9" fill="currentColor"/>',
+  /* ---- New enemies ---- */
+  crossbowman:
+    '<path d="M12 1.8 14.8 5.6h-2v15h-1.6v-15h-2L12 1.8z" fill="currentColor"/><path d="M2.8 6.4c2.8 4 5.8 6 9.2 6.2 3.4-.2 6.4-2.2 9.2-6.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><path d="M2.8 6.4 12 12.8l9.2-6.4" fill="none" stroke="currentColor" stroke-width="1.2" opacity=".75"/>',
+  zealot:
+    '<path d="M4.2 19.8 9.6 14.4" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/><path d="M9.6 14.4c2-4.4 5.4-6.6 9.8-6.2M9.6 14.4c1.2-4.8 3.8-8 7.6-9.8M9.6 14.4c3.4-2.6 7-3.2 10.6-1.6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="19.4" cy="8.2" r="1.3" fill="currentColor"/><circle cx="17.2" cy="4.6" r="1.3" fill="currentColor"/><circle cx="20.2" cy="12.8" r="1.3" fill="currentColor"/>',
+  cleric:
+    '<path d="M12 2.2c2.6 2.4 5 5.6 4.4 10.4l-1.2 3.2H8.8L7.6 12.6C7 7.8 9.4 4.6 12 2.2z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M12 6.6v6.4M9.9 8.8h4.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M7.4 16.2h9.2l1 2.6H6.4l1-2.6z" fill="currentColor"/><path d="M9 21.8c1.8-1.6 4.2-1.6 6 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  paladin:
+    '<path d="M12 2.8 18.8 5.4v6.2c0 4.4-2.7 7.7-6.8 9.8-4.1-2.1-6.8-5.4-6.8-9.8V5.4L12 2.8z" fill="currentColor"/><path d="M12 6.6v9.6M8.6 10.2h6.8" stroke="#0c0b12" stroke-width="2.1" stroke-linecap="round"/><path d="M2.6 2.8l1.8 1.8M21.4 2.8l-1.8 1.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  battering_ram:
+    '<path d="M2.8 8.4h11.6v5.2H2.8z" fill="currentColor"/><path d="M14.4 8.4 21.6 6v10l-7.2-2.4V8.4z" fill="currentColor"/><circle cx="6.4" cy="16.8" r="2.6" fill="currentColor"/><circle cx="14.6" cy="16.8" r="2.6" fill="currentColor"/><circle cx="6.4" cy="16.8" r="1" fill="#0c0b12"/><circle cx="14.6" cy="16.8" r="1" fill="#0c0b12"/><path d="M4.8 5.2 10.4 2.4l5.6 2.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
+  inquisitor:
+    '<path d="M10.8 2.2h2.4v3.6H17v2.4h-3.8v10.2L12 22.2l-1.2-3.8V8.2H7V5.8h3.8V2.2z" fill="currentColor"/><path d="M5.2 4.8 3.4 2.8M18.8 4.8l1.8-2M3.6 10.4H1.6M20.4 10.4h2M6 13.6l-1.8 1.6M18 13.6l1.8 1.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="12" cy="10.2" r="1.4" fill="#0c0b12"/>',
+  up: '<path d="M12 4 19 11.4h-4.2V20H9.2v-8.6H5L12 4z" fill="currentColor"/>',
+  branchA:
+    '<path d="M12 2 15 7l-3 15-3-15 3-5z" fill="currentColor"/><path d="M5 6.5 7.4 10 6.6 16 4.4 11.5 5 6.5zM19 6.5 18.4 11.5 16.4 16 15.6 10 17.8 7.2 19 6.5z" fill="currentColor" opacity=".7"/>',
+  branchB:
+    '<path d="M4.8 8.2c1.5-2.6 4.2-3.8 7.2-3.8s5.7 1.2 7.2 3.8l-3-1.2c-1.2 1.8-2.6 2.6-4.2 2.6s-3-.8-4.2-2.6l-3 1.2z" fill="currentColor"/><path d="M12 9.8 15 13l-3 7.6L9 13l3-3.2z" fill="currentColor"/><circle cx="6" cy="14" r="1.4" fill="currentColor" opacity=".7"/><circle cx="18" cy="14" r="1.4" fill="currentColor" opacity=".7"/>',
+  sell: '<circle cx="12" cy="12" r="8.4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7v10M8.8 10.4h4.6a2 2 0 0 1 0 4H9.6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>',
+  target:
+    '<circle cx="12" cy="12" r="7" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="2.2" fill="currentColor"/><path d="M12 2.4v3.4M12 18.2v3.4M2.4 12h3.4M18.2 12h3.4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+  lock: '<rect x="5" y="10.4" width="14" height="10" rx="1.6" fill="currentColor"/><path d="M8 10.4V8a4 4 0 0 1 8 0v2.4" fill="none" stroke="currentColor" stroke-width="2"/>',
+  lock_open:
+    '<rect x="5" y="10.4" width="14" height="10.2" rx="1.6" fill="currentColor"/><path d="M8.2 10.4V7.8a3.8 3.8 0 0 1 7.3-1.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="14.8" r="1.5" fill="#0c0b12"/><path d="M12 14.8v2.6" stroke="#0c0b12" stroke-width="1.4" stroke-linecap="round"/>',
+  check: '<path d="m4.6 12.4 4.8 4.6L19.6 6.6" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>',
+  coin: '<circle cx="12" cy="12" r="8.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="5.6" fill="none" stroke="currentColor" stroke-width="1.1" opacity=".6"/><path d="M12 7.4v9.2M9.6 9.8c1.8-1 4.8-.6 4.8 1.2s-4.8 1-4.8 2.8 3 1.8 4.8.9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>',
+  skull:
+    '<path d="M12 2.8c4.8 0 8 3.2 8 7.6 0 2.5-1.3 4.3-3 5.4v3.0c0 .7-.5 1.2-1.2 1.2h-1v-2.2h-1.6V20h-2.4v-2.2H9.2V20h-1c-.7 0-1.2-.5-1.2-1.2v-3c-1.7-1.1-3-2.9-3-5.4 0-4.4 3.2-7.6 8-7.6z" fill="currentColor"/><circle cx="8.8" cy="10.8" r="2" fill="#0c0b12"/><circle cx="15.2" cy="10.8" r="2" fill="#0c0b12"/><path d="M12 13.2l-1.2 2.1h2.4L12 13.2z" fill="#0c0b12"/>',
+  clock: '<circle cx="12" cy="12" r="8.6" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 6.8V12l3.6 2.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+  shield: '<path d="M12 2.6 19 5.2v6.2c0 4.6-2.7 8-7 10.2-4.3-2.2-7-5.6-7-10.2V5.2L12 2.6z" fill="currentColor"/>',
+  swords: '<path d="m4 4 10.6 10.6M4 4l1.2 4L16.6 19.4M20 4 9.4 14.6M20 4l-1.2 4L6.2 19.4M7 21l2.2-2.2M17 21l-2.2-2.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="m3.4 18 2.8 2.8M20.6 18l-2.8 2.8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+  heart: '<path d="M12 20.4C6.4 16.6 3.6 13.6 3.6 10a4.4 4.4 0 0 1 8.4-2 4.4 4.4 0 0 1 8.4 2c0 3.6-2.8 6.6-8.4 10.4z" fill="currentColor"/>',
+  close: '<path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>',
+  trophy:
+    '<path d="M7 3.4h10v2.4h3.4v2.2c0 2.6-1.8 4.4-4.2 4.8-.7 1.2-1.5 1.9-2.4 2.2v2.4h3.4v2.6H6.8v-2.6h3.4V15c-.9-.3-1.7-1-2.4-2.2-2.4-.4-4.2-2.2-4.2-4.8V5.8H7V3.4zm0 2.4H5.4v2c0 1.4.9 2.4 2.2 2.7-.4-1.1-.6-2.4-.6-3.8V5.8zm10 0v.9c0 1.4-.2 2.7-.6 3.8 1.3-.3 2.2-1.3 2.2-2.7v-2H17z" fill="currentColor"/>',
+  /* ---- Meta / UI additions ---- */
+  bats:
+    '<path d="M12 9.2c-1.1 0-2 .9-2 2.2 0 2 .7 4.6 2 7.4 1.3-2.8 2-5.4 2-7.4 0-1.3-.9-2.2-2-2.2z" fill="currentColor"/><path d="M10.4 9.8 9.6 6.8l2 1.4zM13.6 9.8l.8-3-2 1.4z" fill="currentColor"/><path d="M10.3 10.2C8.6 7 5.4 5.4 2 5.8c1.8 1.6 2.6 3.6 2.4 6 1.5-.7 2.9-.6 4.1.4-.1 1.7.7 3.2 2.3 4.4-.5-2.2-.4-4.3-.5-6.4z" fill="currentColor"/><path d="M13.7 10.2C15.4 7 18.6 5.4 22 5.8c-1.8 1.6-2.6 3.6-2.4 6-1.5-.7-2.9-.6-4.1.4.1 1.7-.7 3.2-2.3 4.4.5-2.2.4-4.3.5-6.4z" fill="currentColor"/>',
+  range:
+    '<circle cx="12" cy="12" r="8.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="3.1 2.5"/><circle cx="12" cy="12" r="4.6" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><path d="M12 1v2M12 21v2M1 12h2M21 12h2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>',
+  execute:
+    '<circle cx="12" cy="12" r="6.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 1.6v3.6M12 18.8v3.6M1.6 12h3.6M18.8 12h3.6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M12 7.4c2.5 0 4.1 1.6 4.1 3.8 0 1.3-.6 2.1-1.4 2.7v1.5h-1.2v-1.1h-.8v1.1h-1.4v-1.1h-.8v1.1H9.3v-1.5c-.8-.6-1.4-1.4-1.4-2.7 0-2.2 1.6-3.8 4.1-3.8z" fill="currentColor"/><circle cx="10.4" cy="11.2" r="1.05" fill="#0c0b12"/><circle cx="13.6" cy="11.2" r="1.05" fill="#0c0b12"/>',
+  impale:
+    '<path d="M12 1.4 14.5 6.6 12.9 21.6 12 22.6 11.1 21.6 9.5 6.6 12 1.4z" fill="currentColor"/><path d="M3.4 8.4l4.6 1.6M20.6 8.4l-4.6 1.6M2.8 13.8l4.8-1.2M21.2 13.8l-4.8-1.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" opacity=".72"/>',
+  moon:
+    '<circle cx="12" cy="12" r="8.6" fill="currentColor"/><circle cx="9" cy="9.4" r="1.9" fill="#0c0b12" opacity=".42"/><circle cx="14.8" cy="8.6" r="1.2" fill="#0c0b12" opacity=".38"/><circle cx="14.6" cy="14.8" r="2.3" fill="#0c0b12" opacity=".42"/><circle cx="9.2" cy="15.6" r="1.1" fill="#0c0b12" opacity=".38"/>',
+  tree:
+    '<path d="M12 21.6V10.6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M12 13.4c-2.4-3.4-5.6-4.2-8.6-3.6.4 3 3 5 6 5 1 0 1.9-.4 2.6-1.4zM12 12.6c.7 1 1.6 1.4 2.6 1.4 3 0 5.6-2 6-5-3-.6-6.2.2-8.6 3.6z" fill="currentColor"/><circle cx="12" cy="6.2" r="3.4" fill="currentColor"/>',
+  star: '<path d="M12 2.2l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.1l-5.9 3.1 1.2-6.5L2.5 9.1l6.6-.9L12 2.2z" fill="currentColor"/>',
+  essence:
+    '<path d="M12 1.6 16.6 7.2 14.9 16.4 12 22.4 9.1 16.4 7.4 7.2 12 1.6z" fill="currentColor"/><path d="M12 1.6v20.8M7.4 7.2 12 9.8l4.6-2.6M9.1 16.4h5.8" fill="none" stroke="rgba(0,0,0,.4)" stroke-width="1.1" stroke-linejoin="round"/><path d="M8.6 8.4 10 15.4" stroke="rgba(255,255,255,.6)" stroke-width="1.2" stroke-linecap="round"/>',
+  sliders:
+    '<path d="M4 6.4h3.4M12.6 6.4H20M4 12h8.4M17.6 12H20M4 17.6h1.4M10.6 17.6H20" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="10" cy="6.4" r="2.4" fill="currentColor" stroke="#0c0b12" stroke-width="1.2"/><circle cx="15" cy="12" r="2.4" fill="currentColor" stroke="#0c0b12" stroke-width="1.2"/><circle cx="8" cy="17.6" r="2.4" fill="currentColor" stroke="#0c0b12" stroke-width="1.2"/>',
+  music:
+    '<path d="M9.4 17.4V6.2l9.2-2.2v11.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><ellipse cx="6.8" cy="17.6" rx="2.8" ry="2.1" fill="currentColor"/><ellipse cx="16" cy="15.4" rx="2.8" ry="2.1" fill="currentColor"/><path d="M9.4 9.2l9.2-2.2" stroke="currentColor" stroke-width="2.3"/>',
+  settings:
+    '<circle cx="12" cy="12" r="5.4" fill="none" stroke="currentColor" stroke-width="2.4"/><circle cx="12" cy="12" r="1.9" fill="currentColor"/><path d="M12 2.2v3.2M12 18.6v3.2M2.2 12h3.2M18.6 12h3.2M5.1 5.1l2.3 2.3M16.6 16.6l2.3 2.3M18.9 5.1l-2.3 2.3M7.4 16.6l-2.3 2.3" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>',
+  flame:
+    '<path d="M12 2c3.2 3.4 5 6 5 9a5 5 0 0 1-10 0c0-1.8 1-3.2 2.2-4.6.5 1.2 1.2 1.9 2 2.3C10.8 6.4 11 4 12 2z" fill="currentColor"/><path d="M12 13.2c1.4 1.6 2.1 2.7 2.1 4.2a2.1 2.1 0 0 1-4.2 0c0-1.5.7-2.6 2.1-4.2z" fill="currentColor" opacity=".72"/>',
+  bolt: '<path d="M13.4 1.8 5 13.4h5.4L9.4 22.2l8.8-12.2h-5.6l.8-8.2z" fill="currentColor"/>',
+  crown:
+    '<path d="M3.2 18.2 2 7.4l5.4 3.8L12 3.6l4.6 7.6L22 7.4l-1.2 10.8H3.2z" fill="currentColor"/><path d="M4.2 21h15.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="14.4" r="1.2" fill="#0c0b12"/><circle cx="7.2" cy="15.2" r=".9" fill="#0c0b12"/><circle cx="16.8" cy="15.2" r=".9" fill="#0c0b12"/><circle cx="12" cy="2.6" r="1.2" fill="currentColor"/><circle cx="2" cy="6.4" r="1.1" fill="currentColor"/><circle cx="22" cy="6.4" r="1.1" fill="currentColor"/>',
+  info: '<circle cx="12" cy="12" r="8.8" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="12" cy="7.8" r="1.3" fill="currentColor"/><path d="M12 11v6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>',
+  arrow_right: '<path d="M8.6 4.6 16.2 12l-7.6 7.4" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>',
+  arrow_left: '<path d="M15.4 4.6 7.8 12l7.6 7.4" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>',
+  reset:
+    '<path d="M4.8 12a7.2 7.2 0 1 0 2.3-5.3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M5.8 3.6v5h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+  save:
+    '<path d="M4.2 3.6h11.4l4.2 4.2v12.6H4.2V3.6z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M7.6 3.6h7.6v5H7.6z" fill="currentColor"/><path d="M7.2 20.4v-6.2h9.6v6.2" fill="currentColor" opacity=".8"/>',
 };
 
-export function getTowerIcon(type: TowerType): string {
-  switch (type) {
-    case 'spire':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path d="M6 21.5h12l-1.8-3H7.8L6 21.5Z" fill="#1c192a" stroke="#c9a24d" stroke-width="1.2"/>
-        <path d="M8.5 18.5L10.3 9h3.4l1.8 9.5H8.5Z" fill="#26243a" stroke="#c9a24d" stroke-width="1.2"/>
-        <path d="M7 15.5l2.8-3.2M17 15.5l-2.8-3.2" stroke="#8a7241" stroke-width="1.3" stroke-linecap="round"/>
-        <polygon points="12,1.8 15.6,7.6 12,13.6 8.4,7.6" fill="#a80d2a" stroke="#ffd66b" stroke-width="1.2" stroke-linejoin="round"/>
-        <polygon points="12,3.4 14,7.6 12,11.6 10,7.6" fill="#ff2952"/>
-        <polygon points="12,4.4 13.1,7.3 12,9.2" fill="#ffd6e0" opacity="0.85"/>
-      </svg>`;
+/** Safe default icon (never returns undefined markup). */
+const FALLBACK_ICON: IconName = 'blood';
 
-    case 'cauldron':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path d="M7.5 17.5L5.2 21.5M16.5 17.5l2.3 4" stroke="#9e8756" stroke-width="2" stroke-linecap="round"/>
-        <path d="M3.8 10.5c-.8-.6-.8-2 .4-2.2M20.2 10.5c.8-.6.8-2-.4-2.2" stroke="#c9a24d" stroke-width="1.4" stroke-linecap="round"/>
-        <path d="M4.5 10h15a7.5 7.5 0 0 1-15 0Z" fill="#1e1c2b" stroke="#c9a24d" stroke-width="1.4" stroke-linejoin="round"/>
-        <ellipse cx="12" cy="10" rx="7.2" ry="2.6" fill="#c91c22" stroke="#ffd66b" stroke-width="1"/>
-        <ellipse cx="12" cy="9.9" rx="5.2" ry="1.5" fill="#ff6a1f"/>
-        <circle cx="9.2" cy="6.4" r="1.4" fill="#ff4532" stroke="#ffcf70" stroke-width="0.8"/>
-        <circle cx="13.8" cy="4.4" r="1.8" fill="#ff2e4d" stroke="#ffcf70" stroke-width="0.8"/>
-        <circle cx="16.4" cy="7.2" r="0.9" fill="#ffd66b"/>
-        <path d="M7.5 13.5a5 5 0 0 0 4.5 2.4" stroke="#ff7a45" stroke-width="1.1" stroke-linecap="round" opacity="0.6"/>
-      </svg>`;
+const hasOwn = Object.prototype.hasOwnProperty;
 
-    case 'prism':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <ellipse cx="12" cy="12" rx="9.4" ry="4.1" transform="rotate(-28 12 12)" stroke="#c9a24d" stroke-width="1.3"/>
-        <ellipse cx="12" cy="12" rx="9.4" ry="4.1" transform="rotate(28 12 12)" stroke="#ffd66b" stroke-width="1.1" opacity="0.8"/>
-        <path d="M12 1.8l1.2 3M12 19.2l1.2 3M2 12h2.8M19.2 12H22" stroke="#ff5e78" stroke-width="1.3" stroke-linecap="round" opacity="0.75"/>
-        <polygon points="12,3.4 17,12 12,20.6 7,12" fill="#5e0c29" stroke="#ffd66b" stroke-width="1.3" stroke-linejoin="round"/>
-        <polygon points="12,5.6 15.2,12 12,18.4 8.8,12" fill="#ff2e5f"/>
-        <polygon points="12,7.2 13.8,12 12,15.6 10.2,12" fill="#fff3f5"/>
-        <path d="M12 7.2v8.4" stroke="#fff" stroke-width="0.9"/>
-      </svg>`;
-
-    case 'crypt':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <polygon points="3.5,20.5 5.4,11 7.6,20.5" fill="#d8cbb5" stroke="#453c48" stroke-width="0.9"/>
-        <polygon points="16.4,20.5 18.6,11 20.5,20.5" fill="#d8cbb5" stroke="#453c48" stroke-width="0.9"/>
-        <path d="M5.8 21V9.5L12 3.2l6.2 6.3V21H5.8Z" fill="#1b1c2a" stroke="#c9a24d" stroke-width="1.3" stroke-linejoin="round"/>
-        <path d="M8.4 21v-6a3.6 3.6 0 0 1 7.2 0v6" fill="#0d262b" stroke="#42ffd8" stroke-width="1.1"/>
-        <path d="M12 6.8c-1.8 0-3 1.2-3 2.7 0 .9.5 1.7 1.2 2.2v1h3.6v-1c.7-.5 1.2-1.3 1.2-2.2 0-1.5-1.2-2.7-3-2.7Z" fill="#e8dcc6"/>
-        <circle cx="10.9" cy="9.5" r="0.85" fill="#42ffd8"/>
-        <circle cx="13.1" cy="9.5" r="0.85" fill="#42ffd8"/>
-        <polygon points="12,13.4 13.8,20.8 10.2,20.8" fill="#42ffd8" opacity="0.8"/>
-      </svg>`;
-
-    case 'obelisk':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <ellipse cx="12" cy="19.6" rx="7.6" ry="2.2" fill="#2c0e4a" stroke="#b142ff" stroke-width="1.3"/>
-        <polygon points="12,2.2 16.5,8.6 14.8,17.2 9.2,17.2 7.5,8.6" fill="#1c192b" stroke="#ffd66b" stroke-width="1.3" stroke-linejoin="round"/>
-        <polygon points="12,4 14.4,8.6 12,13.2 9.6,8.6" fill="#6b24ab"/>
-        <path d="M8.7 8.8c1.9-1.7 4.7-1.7 6.6 0-1.9 1.7-4.7 1.7-6.6 0Z" fill="#e9c8ff"/>
-        <circle cx="12" cy="8.8" r="1.4" fill="#2c0e4a"/>
-        <circle cx="12" cy="8.8" r="0.65" fill="#ffd66b"/>
-        <path d="M12 13.4v2.6" stroke="#c77dff" stroke-width="1.2" stroke-linecap="round"/>
-      </svg>`;
-  }
+export function icon(name: string, className = ''): string {
+  const key = typeof name === 'string' && hasOwn.call(PATHS, name) ? (name as IconName) : FALLBACK_ICON;
+  const path = PATHS[key] ?? PATHS[FALLBACK_ICON];
+  return `<svg class="svg-icon ${className}" viewBox="0 0 24 24" aria-hidden="true" focusable="false">${path}</svg>`;
 }
 
-export function getVillageIcon(type: VillageBuildingType): string {
-  switch (type) {
-    case 'winery':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path d="M3 11.4L12 4l9 7.4V20.5H3V11.4Z" fill="#3a1624" stroke="#c9a24d" stroke-width="1.3" stroke-linejoin="round"/>
-        <path d="M2 11.8L12 3.2l10 8.6" stroke="#ffd66b" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
-        <path d="M8 20.5v-5a4 4 0 0 1 8 0v5" fill="#1f0b14" stroke="#c9a24d" stroke-width="1.1"/>
-        <circle cx="12" cy="15.8" r="2.7" fill="#b50c2b" stroke="#ff8ea4" stroke-width="0.9"/>
-        <circle cx="11.2" cy="15" r="0.8" fill="#ffd6e0"/>
-        <circle cx="7" cy="11.5" r="1.1" fill="#ff1e46"/>
-        <circle cx="17" cy="11.5" r="1.1" fill="#ff1e46"/>
-      </svg>`;
-
-    case 'apothecary':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <rect x="8.8" y="3" width="6.4" height="2.4" rx="0.6" fill="#9e7438" stroke="#ffd66b" stroke-width="1"/>
-        <path d="M9.6 5.4h4.8v3.2l4.4 7.6a3.8 3.8 0 0 1-3.3 5.7H8.5a3.8 3.8 0 0 1-3.3-5.7l4.4-7.6V5.4Z" fill="#112e28" stroke="#4df0a4" stroke-width="1.4" stroke-linejoin="round"/>
-        <path d="M7.1 15.8h9.8l1 1.7a2.4 2.4 0 0 1-2.1 3.5H8.2a2.4 2.4 0 0 1-2.1-3.5l1-1.7Z" fill="#23c97d"/>
-        <circle cx="10.2" cy="17.8" r="1" fill="#b8ffe0"/>
-        <circle cx="13.8" cy="13.5" r="1.1" fill="#4df0a4"/>
-        <circle cx="11.4" cy="10.6" r="0.8" fill="#b8ffe0"/>
-      </svg>`;
-
-    case 'belfry':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path d="M3.5 9.5a8.5 8.5 0 0 1 1.8-4.2M20.5 9.5a8.5 8.5 0 0 0-1.8-4.2" stroke="#ffd66b" stroke-width="1.2" stroke-linecap="round" opacity="0.75"/>
-        <path d="M12 1.8v2.4M10.8 3h2.4" stroke="#ffd66b" stroke-width="1.3" stroke-linecap="round"/>
-        <path d="M12 4.2a5.5 5.5 0 0 0-5.5 5.5V15L4.3 17.6h15.4L17.5 15V9.7A5.5 5.5 0 0 0 12 4.2Z" fill="#a87c38" stroke="#ffd66b" stroke-width="1.4" stroke-linejoin="round"/>
-        <path d="M10.2 6.8a3.2 3.2 0 0 0-2 3.2v4.2" stroke="#fff2c2" stroke-width="1.1" stroke-linecap="round" opacity="0.7"/>
-        <circle cx="12" cy="19.6" r="2.1" fill="#ffd66b" stroke="#5e3e12" stroke-width="1"/>
-      </svg>`;
-
-    case 'foundry':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path d="M8.5 9.2c0-2.8 1.9-5.4 3.5-6.6 1.6 1.2 3.5 3.8 3.5 6.6a3.5 3.5 0 0 1-7 0Z" fill="#ff5a1f"/>
-        <path d="M10.3 9.4c0-1.5.9-3 1.7-3.7.8.7 1.7 2.2 1.7 3.7a1.7 1.7 0 0 1-3.4 0Z" fill="#ffd66b"/>
-        <path d="M3.5 11.2h17v2.3l-4.2 1.6v2.8l2.5 2.6H5.2l2.5-2.6v-2.8L3.5 13.5v-2.3Z" fill="#2c3040" stroke="#c9a24d" stroke-width="1.3" stroke-linejoin="round"/>
-        <path d="M7 11.2h10v1.8H7z" fill="#ff7336"/>
-        <circle cx="6" cy="5.5" r="0.9" fill="#ffd66b"/>
-        <circle cx="18.2" cy="6.6" r="1" fill="#ff6a1f"/>
-      </svg>`;
-
-    case 'manor':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path d="M4 21V9.5L6.5 4 9 9.5V12h6V9.5L17.5 4 20 9.5V21H4Z" fill="#221931" stroke="#c9a24d" stroke-width="1.3" stroke-linejoin="round"/>
-        <path d="M9 12L12 7.5 15 12" fill="#3a1936" stroke="#ffd66b" stroke-width="1.2" stroke-linejoin="round"/>
-        <circle cx="12" cy="13.5" r="2.6" fill="#ff2f59" stroke="#ffd66b" stroke-width="1"/>
-        <circle cx="12" cy="13.5" r="1" fill="#fff0f5"/>
-        <path d="M10.2 21v-3.2a1.8 1.8 0 0 1 3.6 0V21" fill="#ffcb6e" stroke="#614228" stroke-width="0.9"/>
-        <rect x="5.6" y="13" width="1.6" height="2.4" fill="#ffcb6e"/>
-        <rect x="16.8" y="13" width="1.6" height="2.4" fill="#ffcb6e"/>
-      </svg>`;
-  }
-}
-
-export function getEnemyIcon(type: EnemyType): string {
-  switch (type) {
-    case 'militia':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path d="M5.5 21l2-8.5h7l2 8.5h-11Z" fill="#7d5840" stroke="#2c1d14" stroke-width="1.1"/>
-        <circle cx="11" cy="7.8" r="3" fill="#e6be9e" stroke="#422c1e" stroke-width="1"/>
-        <path d="M7.6 7.5c0-2.4 1.6-4.1 3.4-4.1s3.4 1.7 3.4 4.1c-1.5-.8-5.3-.8-6.8 0Z" fill="#5e4030"/>
-        <path d="M18.8 6.5v14.5M16.8 3.5v4h4v-4M18.8 3.5v4" stroke="#cfdbe8" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
-      </svg>`;
-
-    case 'torchbearer':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path d="M5 20.5l2.5-7.8 4.8.6 1.5 7.2H5Z" fill="#b83227" stroke="#301014" stroke-width="1"/>
-        <circle cx="9.6" cy="9.2" r="2.7" fill="#e6be9e"/>
-        <path d="M15.8 20.5l1-9.5" stroke="#7a4927" stroke-width="2" stroke-linecap="round"/>
-        <path d="M16.8 2.2c2.2 2.4 3.6 4.7 3.6 6.8a3.6 3.6 0 0 1-7.2 0c0-2.1 1.4-4.4 3.6-6.8Z" fill="#ff5a00"/>
-        <path d="M16.8 5.2c1.2 1.4 1.9 2.7 1.9 3.9a1.9 1.9 0 0 1-3.8 0c0-1.2.7-2.5 1.9-3.9Z" fill="#ffd66b"/>
-      </svg>`;
-
-    case 'knight':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path d="M12 2.4l7.6 3.1v6.2c0 5-3.4 8.6-7.6 10-4.2-1.4-7.6-5-7.6-10V5.5L12 2.4Z" fill="#cfddef" stroke="#2c3547" stroke-width="1.4" stroke-linejoin="round"/>
-        <path d="M12 3.8l6.2 2.5v5.4c0 4.1-2.6 7-6.2 8.2V3.8Z" fill="#eef5ff" opacity="0.65"/>
-        <path d="M12 6.2v12.2M7.6 10.6h8.8" stroke="#d9a43d" stroke-width="2.1" stroke-linecap="round"/>
-        <path d="M12 6.2v12.2M7.6 10.6h8.8" stroke="#fff0b0" stroke-width="0.8" stroke-linecap="round"/>
-      </svg>`;
-
-    case 'arbalest':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path d="M3.8 19.8l3.8-8.2 3.8-2.2-1.6-4.2L4 7.8 2 14.5l1.8 5.3Z" fill="#285442" stroke="#9be4ff" stroke-width="0.8"/>
-        <path d="M6.5 9.5C10.5 3.5 16.5 3.5 20.5 9.5" stroke="#c8dcf2" stroke-width="1.8" stroke-linecap="round"/>
-        <path d="M6.5 9.5L13.5 11.4 20.5 9.5" stroke="#6c8aa8" stroke-width="1"/>
-        <path d="M13.5 3.8v16.4" stroke="#855b3c" stroke-width="2.2" stroke-linecap="round"/>
-        <polygon points="13.5,1.8 16.2,6.2 10.8,6.2" fill="#9be4ff" stroke="#fff" stroke-width="0.7"/>
-        <path d="M10.4 13.5h6.2" stroke="#c9a24d" stroke-width="1.4" stroke-linecap="round"/>
-      </svg>`;
-
-    case 'witch_hunter':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <circle cx="12" cy="11.5" r="9.2" stroke="#fff2b2" stroke-width="1.1" stroke-dasharray="2.5 2" opacity="0.75"/>
-        <polygon points="12,2.2 15.8,10.6 8.2,10.6" fill="#1e1b29" stroke="#fff2b2" stroke-width="1.2" stroke-linejoin="round"/>
-        <rect x="8.8" y="8.8" width="6.4" height="1.5" fill="#d9a43d"/>
-        <ellipse cx="12" cy="10.8" rx="8.4" ry="2.2" fill="#282436" stroke="#fff2b2" stroke-width="1.1"/>
-        <path d="M8.8 13.2h6.4l1.2 6.8H7.6l1.2-6.8Z" fill="#3a3350" stroke="#181522" stroke-width="1"/>
-        <circle cx="12" cy="16.5" r="2.2" fill="#fff2b2"/>
-        <circle cx="12" cy="16.5" r="1" fill="#ffffff"/>
-      </svg>`;
-
-    case 'inquisitor':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <circle cx="12" cy="11" r="9.5" stroke="#ffd66b" stroke-width="1.3" stroke-dasharray="2 2"/>
-        <path d="M12 1.2l1.2 3.2M4 5l2.4 2.2M20 5l-2.4 2.2" stroke="#fff2b2" stroke-width="1.4" stroke-linecap="round"/>
-        <path d="M6.2 9.4L8.5 5l3.5 3 3.5-3 2.3 4.4V15c0 3.6-2.4 6.2-5.8 7-3.4-.8-5.8-3.4-5.8-7V9.4Z" fill="#f4ecd8" stroke="#f2c249" stroke-width="1.4" stroke-linejoin="round"/>
-        <path d="M8.4 13h7.2" stroke="#1c1522" stroke-width="2" stroke-linecap="round"/>
-        <path d="M12 9.2v8.8M9.5 14.2h5" stroke="#bd1628" stroke-width="1.5" stroke-linecap="round"/>
-        <circle cx="12" cy="7.3" r="1.2" fill="#ff1e46"/>
-      </svg>`;
-  }
-}
-
-export function getSpellIcon(id: SpellId): string {
-  switch (id) {
-    case 'blood_mist':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <circle cx="12" cy="12" r="9.2" fill="rgba(160,12,42,0.38)" stroke="#ff3858" stroke-width="1.4"/>
-        <path d="M12 5.2a6.8 6.8 0 0 1 6.2 4" stroke="#ff9aad" stroke-width="1.7" stroke-linecap="round"/>
-        <path d="M12 18.8a6.8 6.8 0 0 1-6.2-4" stroke="#ff5e78" stroke-width="1.7" stroke-linecap="round"/>
-        <path d="M6.8 11.4c1.8-2.4 3.6 2 5.2-.4s3.4 2 5.2-.4" stroke="#ffd6e0" stroke-width="1.6" stroke-linecap="round"/>
-        <path d="M7.8 15.2c1.6-1.6 3.1 1.6 4.4-.2s2.8 1.5 4.2-.2" stroke="#ff3858" stroke-width="1.4" stroke-linecap="round"/>
-        <circle cx="12" cy="12" r="1.7" fill="#fff0f3"/>
-      </svg>`;
-
-    case 'crimson_swoop':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path d="M3 18.5C6.5 9.2 13 4.2 21 3.8c-5.5 2.4-10.2 6.8-12.5 14.7H3Z" fill="#ff1e46" stroke="#fff2f5" stroke-width="1.1" stroke-linejoin="round"/>
-        <path d="M7.2 20.4c2.8-6.4 7.6-10.2 14-11.2-4 2.2-7.3 5.5-9.2 11.2H7.2Z" fill="#ff6983" opacity="0.9"/>
-        <path d="M2.6 13.4C5.4 7.5 10.1 4.1 16.5 2.6c-4 2-7.2 4.9-9.8 10.8H2.6Z" fill="#ffd66b" opacity="0.9"/>
-        <circle cx="18.2" cy="16.2" r="1.1" fill="#ffd66b"/>
-        <circle cx="14.5" cy="19.2" r="0.9" fill="#ff5e78"/>
-      </svg>`;
-
-    case 'blood_eclipse':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <circle cx="12" cy="10.2" r="6.8" fill="#180611" stroke="#ff3858" stroke-width="1.8"/>
-        <circle cx="12" cy="10.2" r="8.2" stroke="#ffd66b" stroke-width="1" stroke-dasharray="2 2.2" opacity="0.8"/>
-        <path d="M8.8 5.2a5.5 5.5 0 0 1 7.6 7.8A5.2 5.2 0 1 0 8.8 5.2Z" fill="#ff1e46"/>
-        <path d="M6.2 16.2l-2.4 5.2M12.2 16.5l-2 5.4M18.4 15.8l-2.4 5.6" stroke="#ff6b35" stroke-width="1.9" stroke-linecap="round"/>
-        <circle cx="3.8" cy="21.4" r="1.1" fill="#ffd66b"/>
-        <circle cx="10.2" cy="21.9" r="1.2" fill="#ffd66b"/>
-        <circle cx="16" cy="21.4" r="1.1" fill="#ffd66b"/>
-      </svg>`;
-
-    case 'coven_verdict':
-      return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <polygon points="9.2,2 14.8,2 13.6,20.5 10.4,20.5" fill="rgba(255,214,107,0.38)"/>
-        <path d="M12 1.8v18.4" stroke="#fff6d6" stroke-width="2" stroke-linecap="round"/>
-        <polygon points="3.5,20.5 6.8,10.2 9.2,20.5" fill="#1d182b" stroke="#ffd66b" stroke-width="1.1"/>
-        <polygon points="20.5,20.5 17.2,10.2 14.8,20.5" fill="#1d182b" stroke="#ffd66b" stroke-width="1.1"/>
-        <polygon points="7.5,21.4 12,13.6 16.5,21.4" fill="#8f0d2b" stroke="#ffd66b" stroke-width="1.2" stroke-linejoin="round"/>
-        <path d="M6.5 6.5l11 0" stroke="#ffd66b" stroke-width="1.6" stroke-linecap="round"/>
-        <circle cx="12" cy="6.5" r="2.2" fill="#ff1e46" stroke="#fff6d6" stroke-width="1"/>
-      </svg>`;
-  }
-}
+export const ICON_NAMES = Object.keys(PATHS) as IconName[];

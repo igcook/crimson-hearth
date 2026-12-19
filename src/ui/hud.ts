@@ -1,493 +1,800 @@
-import { ENEMY_STATS, SPELL_DEFS, VILLAGE_DEFS, WARCAMP_STAGE_NAMES, WAVES } from '../data/balance';
-import { getWavePreviewCounts } from '../sim/waveManager';
-import type { EnemyType, GameState, SimSpeed, SpellId } from '../types';
-import { getEnemyIcon, getSpellIcon, ICONS } from './icons';
+import {
+  CORE,
+  ENEMIES,
+  ENEMY_VARIANTS,
+  SPELLS,
+  SPELL_BLOODMOON,
+  SPELL_ORDER,
+  WAVE_COUNT,
+  warcampStageName,
+  warcampStageSubtitle,
+  waveComposition,
+  waveDef,
+  waveTotalCount,
+} from '../data/balance';
+import type { EnemyVariant, GameState, SpellId } from '../types';
+import { icon } from './icons';
 
-export interface HUDCallbacks {
-  onStartWave: () => void;
-  onTogglePause: () => void;
-  onToggleSpeed: () => void;
-  onToggleMute: () => void;
-  onOpenMapSelect: () => void;
-  onRestart: () => void;
-  onArmSpell: (id: SpellId) => void;
+export interface HudUiState {
+  paused: boolean;
+  speed: 1 | 2;
+  muted: boolean;
+  armedSpell: SpellId | null;
+  difficultyName?: string;
+  difficultyAccent?: string;
+  bossName?: string;
+  bossHpFrac?: number;
+  bossShieldFrac?: number;
+  bloodMoonFrac?: number;
 }
 
-const SPELL_ORDER: { id: SpellId; shortTag: string }[] = [
-  { id: 'blood_mist', shortTag: 'Slow 55% · Silence' },
-  { id: 'crimson_swoop', shortTag: '110 AP · Execute' },
-  { id: 'blood_eclipse', shortTag: '9 Meteors · AoE' },
-  { id: 'coven_verdict', shortTag: 'Stun 2.2s · Shred' },
-];
+export interface HudCallbacks {
+  onStartWave(): void;
+  onTogglePause(): void;
+  onToggleSpeed(): void;
+  onToggleMute(): void;
+  onOpenMaps(): void;
+  onArmSpell(spell: SpellId): void;
+  onWaveHover(show: boolean, anchor: HTMLElement | null): void;
+  onOpenSettings?(): void;
+}
 
-export class GameHUD {
+/** Short, single-glance blurbs under each spell medallion. */
+const SPELL_BLURBS: Record<SpellId, string> = {
+  mist: 'Slow 50% · Silence auras · 5s',
+  swoop: '85 AP slash · Execute below 15% HP',
+  nova: '140 AP burst · Stun 1.2s · Burn',
+  bloodmoon: '+40% tower haste · −20% enemy speed',
+};
+
+const TOAST_KINDS = new Set(['info', 'gold', 'crimson', 'warn', 'essence']);
+const TOAST_ICONS: Record<string, string> = {
+  info: 'info',
+  gold: 'blood',
+  crimson: 'flame',
+  warn: 'shield',
+  essence: 'essence',
+};
+
+function clamp01(v: number): number {
+  if (!Number.isFinite(v)) return 0;
+  return Math.max(0, Math.min(1, v));
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => (c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : c === '"' ? '&quot;' : '&#39;'));
+}
+
+interface SpellRefs {
+  btn: HTMLButtonElement;
+  cdText: HTMLElement;
+}
+
+/**
+ * Pure DOM HUD: top bar (Blood, Gate HP, wave panel with difficulty + warcamp
+ * stage badges, Start Wave CTA, upcoming roster, pause / speed / mute / maps),
+ * Blood Moon chip, gothic boss health bar, four bottom spell medallions with
+ * radial cooldown sweep, and a typed toast stack. Only values that actually
+ * changed are written to the DOM each frame.
+ */
+export class Hud {
   private root: HTMLElement;
-  private topBar: HTMLElement;
-  private spellBar: HTMLElement;
-  private spellTip: HTMLElement;
-  private hints: HTMLElement;
-  private toast: HTMLElement;
+  private cb: HudCallbacks;
+  private el: HTMLElement;
 
-  private bloodValEl!: HTMLElement;
-  private gateValEl!: HTMLElement;
-  private gateBarFillEl!: HTMLElement;
-  private gateChipEl!: HTMLElement;
-  private civicBuffStripEl!: HTMLElement;
-
-  private waveTitleEl!: HTMLElement;
-  private warcampBadgeEl!: HTMLElement;
-  private diffHudEl!: HTMLElement;
-  private waveSubEl!: HTMLElement;
-  private waveProgressTrackEl!: HTMLElement;
-  private waveProgressFillEl!: HTMLElement;
-  private waveRosterRowEl!: HTMLElement;
-  private startWaveBtn!: HTMLButtonElement;
-
-  private bossBarEl!: HTMLElement;
-  private bossNameEl!: HTMLElement;
-  private bossArmorEl!: HTMLElement;
-  private bossHpTextEl!: HTMLElement;
-  private bossHpFillEl!: HTMLElement;
-
+  private bloodBox!: HTMLElement;
+  private bloodValue!: HTMLElement;
+  private gateBox!: HTMLElement;
+  private gateValue!: HTMLElement;
+  private gateFill!: HTMLElement;
+  private wavePanel!: HTMLElement;
+  private waveLabel!: HTMLElement;
+  private diffBadge!: HTMLElement;
+  private diffText!: HTMLElement;
+  private stageBadge!: HTMLElement;
+  private stageText!: HTMLElement;
+  private waveSub!: HTMLElement;
+  private progressFill!: HTMLElement;
+  private startBtn!: HTMLButtonElement;
+  private startMain!: HTMLElement;
+  private startBonus!: HTMLElement;
+  private roster!: HTMLElement;
   private pauseBtn!: HTMLButtonElement;
   private speedBtn!: HTMLButtonElement;
   private muteBtn!: HTMLButtonElement;
-  private spellSlots: Record<
-    SpellId,
-    { el: HTMLElement; fill: HTMLElement; text: HTMLElement }
-  >;
+  private mapsBtn!: HTMLButtonElement;
+  private settingsBtn!: HTMLButtonElement;
+  private bloodmoonChip!: HTMLElement;
+  private bloodmoonSec!: HTMLElement;
+  private bloodmoonFill!: HTMLElement;
+  private bossBar!: HTMLElement;
+  private bossName!: HTMLElement;
+  private bossFill!: HTMLElement;
+  private bossShield!: HTMLElement;
+  private bossShieldTag!: HTMLElement;
+  private bossShieldVal!: HTMLElement;
+  private toasts!: HTMLElement;
+  private spellRefs: Record<SpellId, SpellRefs>;
 
+  /* Change caches — -1 / '' / null mean "not yet applied". */
   private lastBlood = -1;
-  private lastStartBtnHtml = '';
-  private lastRosterHtml = '';
-  private lastCivicHtml = '';
+  private lastGate = -1;
+  private lastGateMax = -1;
+  private lastWaveLabel = '';
+  private lastStageName = '';
+  private lastSub = '';
+  private lastStartLabel = '';
+  private lastStartBonus = '';
+  private lastStartVisible: boolean | null = null;
+  private lastRosterKey: string | null = null;
+  private lastProgress = -1;
+  private lastPaused: boolean | null = null;
+  private lastSpeed: 0 | 1 | 2 = 0;
+  private lastMuted: boolean | null = null;
+  private armedInit = false;
+  private armed: Record<SpellId, boolean> = { mist: false, swoop: false, nova: false, bloodmoon: false };
+  private spellReady: Record<SpellId, boolean | null> = { mist: null, swoop: null, nova: null, bloodmoon: null };
+  private spellCooling: Record<SpellId, boolean | null> = { mist: null, swoop: null, nova: null, bloodmoon: null };
+  private spellEnded: Record<SpellId, boolean | null> = { mist: null, swoop: null, nova: null, bloodmoon: null };
+  private spellCdSec: Record<SpellId, number> = { mist: -1, swoop: -1, nova: -1, bloodmoon: -1 };
+  private spellCdFrac: Record<SpellId, number> = { mist: -1, swoop: -1, nova: -1, bloodmoon: -1 };
+  private lastDiffInit = false;
+  private diffVisible = false;
+  private lastDiffName = '';
+  private lastDiffAccent = '';
+  private bossVisible: boolean | null = null;
   private lastBossName = '';
-  private toastTimer = 0;
+  private lastBossHp = -1;
+  private lastBossShield = -1;
+  private lastBossShieldTag = '';
+  private lastMoonVisible: boolean | null = null;
+  private lastMoonSec = '';
+  private lastMoonFrac = -1;
 
-  constructor(container: HTMLElement, callbacks: HUDCallbacks) {
-    this.root = container;
+  constructor(root: HTMLElement, cb: HudCallbacks) {
+    this.root = root;
+    this.cb = cb;
+    root.innerHTML = this.template();
+    this.el = this.q('hud');
 
-    // Top Bar
-    this.topBar = document.createElement('div');
-    this.topBar.className = 'hud-top-bar';
-    this.topBar.innerHTML = `
-      <div class="hud-left-stack">
-        <div class="hud-panel filigree-panel">
-          <div class="stat-chip">
-            ${ICONS.blood}
-            <div>
-              <div class="stat-label">Blood</div>
-              <div class="stat-value blood tabular" data-role="blood">240</div>
-            </div>
-          </div>
-          <div class="divider-v"></div>
-          <div class="stat-chip" data-role="gate-chip">
-            ${ICONS.gate}
-            <div class="gate-bar-wrap">
-              <div class="gate-label-row">
-                <span class="stat-label">Village Gate</span>
-                <span class="stat-value gate-num tabular" data-role="gate">25/25</span>
-              </div>
-              <div class="gate-bar-track">
-                <div class="gate-bar-fill" data-role="gate-fill" style="width:100%"></div>
-              </div>
-            </div>
-          </div>
-        </div>
-        <div class="civic-buff-strip" data-role="civic-strip" style="display:none;"></div>
-      </div>
+    this.bloodBox = this.q('hud-blood');
+    this.bloodValue = this.q('hud-blood-value');
+    this.gateBox = this.q('hud-gate');
+    this.gateValue = this.q('hud-gate-value');
+    this.gateFill = this.q('hud-gate-fill');
+    this.wavePanel = this.q('hud-wave-panel');
+    this.waveLabel = this.q('hud-wave-label');
+    this.diffBadge = this.q('hud-diff-badge');
+    this.diffText = this.ref('diff-text');
+    this.stageBadge = this.q('hud-stage-badge');
+    this.stageText = this.ref('stage-text');
+    this.waveSub = this.q('hud-wave-sub');
+    this.progressFill = this.q('hud-wave-progress-fill');
+    this.startBtn = this.q<HTMLButtonElement>('hud-start-wave');
+    this.startMain = this.ref('start-main');
+    this.startBonus = this.q('hud-start-bonus');
+    this.roster = this.q('hud-wave-roster');
+    this.pauseBtn = this.q<HTMLButtonElement>('hud-pause');
+    this.speedBtn = this.q<HTMLButtonElement>('hud-speed');
+    this.muteBtn = this.q<HTMLButtonElement>('hud-mute');
+    this.mapsBtn = this.q<HTMLButtonElement>('hud-maps');
+    this.settingsBtn = this.q<HTMLButtonElement>('hud-settings');
+    this.bloodmoonChip = this.q('hud-bloodmoon');
+    this.bloodmoonSec = this.q('hud-bloodmoon-sec');
+    this.bloodmoonFill = this.q('hud-bloodmoon-fill');
+    this.bossBar = this.q('hud-boss');
+    this.bossName = this.q('hud-boss-name');
+    this.bossFill = this.q('hud-boss-fill');
+    this.bossShield = this.q('hud-boss-shield');
+    this.bossShieldTag = this.q('hud-boss-shield-tag');
+    this.bossShieldVal = this.q('hud-boss-shield-val');
+    this.toasts = this.q('hud-toasts');
 
-      <div class="wave-center-group">
-        <div class="wave-card filigree-panel">
-          <span class="filigree-corner tl"></span>
-          <span class="filigree-corner tr"></span>
-          <span class="filigree-corner bl"></span>
-          <span class="filigree-corner br"></span>
-          <div class="wave-card-row">
-            <div class="wave-title gothic-title tabular" data-role="wave-title">Wave 1 / 10</div>
-            <span class="warcamp-badge stage-1" data-role="warcamp-badge">Scouting Camp</span>
-            <span class="diff-hud-pill tabular" data-role="diff-hud">1.0x</span>
-          </div>
-          <div class="wave-subtitle" data-role="wave-sub">First Probe — prepare your defenses, then launch.</div>
-          <div class="wave-progress-track" data-role="wave-prog-track" style="display:none;">
-            <div class="wave-progress-fill" data-role="wave-prog-fill" style="width:0%"></div>
-          </div>
-          <button class="start-wave-btn" data-role="start-wave" type="button"></button>
-          <div class="wave-roster-row" data-role="wave-roster"></div>
-        </div>
+    this.spellRefs = {} as Record<SpellId, SpellRefs>;
+    for (const id of SPELL_ORDER) {
+      const btn = this.q<HTMLButtonElement>(`spell-${id}`);
+      const cdText = btn.querySelector<HTMLElement>('.sm-cd-text');
+      this.spellRefs[id] = { btn, cdText: cdText ?? document.createElement('span') };
+    }
 
-        <div class="boss-hp-banner" data-role="boss-banner" style="display:none;">
-          <div class="boss-hp-head">
-            <div class="boss-title-wrap">
-              <span class="boss-crown-icon">${ICONS.crown}</span>
-              <span class="boss-name gothic-title" data-role="boss-name">Grand Inquisitor</span>
-              <span class="boss-armor-pill tabular" data-role="boss-armor">${ICONS.shield}<span>12</span></span>
-            </div>
-            <div class="boss-hp-text tabular" data-role="boss-hp-text">1650 / 1650</div>
-          </div>
-          <div class="boss-hp-track">
-            <div class="boss-hp-fill" data-role="boss-hp-fill" style="width:100%"></div>
-          </div>
-        </div>
-      </div>
+    this.bind();
+  }
 
-      <div class="hud-panel hud-controls-panel filigree-panel">
-        <button class="ctrl-btn" data-role="pause" title="Pause (Space)" aria-label="Pause">${ICONS.pause}</button>
-        <button class="ctrl-btn speed-btn tabular" data-role="speed" title="Cycle Speed (F): 1x / 2x / 3x" aria-label="Game Speed">1x</button>
-        <button class="ctrl-btn" data-role="mute" title="Mute Audio (M)" aria-label="Mute Audio">${ICONS.soundOn}</button>
-        <div class="divider-v" style="height:22px;"></div>
-        <button class="ctrl-btn" data-role="restart" title="Restart Map" aria-label="Restart Map">${ICONS.restart}</button>
-        <button class="ctrl-btn" data-role="maps" title="Map Select" aria-label="Map Select">${ICONS.map}</button>
-      </div>
-    `;
-    this.root.appendChild(this.topBar);
+  private q<T extends HTMLElement = HTMLElement>(id: string): T {
+    return this.root.querySelector<T>(`#${id}`)!;
+  }
 
-    this.bloodValEl = this.topBar.querySelector('[data-role="blood"]')!;
-    this.gateValEl = this.topBar.querySelector('[data-role="gate"]')!;
-    this.gateBarFillEl = this.topBar.querySelector('[data-role="gate-fill"]')!;
-    this.gateChipEl = this.topBar.querySelector('[data-role="gate-chip"]')!;
-    this.civicBuffStripEl = this.topBar.querySelector('[data-role="civic-strip"]')!;
+  private ref<T extends HTMLElement = HTMLElement>(name: string): T {
+    return this.root.querySelector<T>(`[data-ref="${name}"]`)!;
+  }
 
-    this.waveTitleEl = this.topBar.querySelector('[data-role="wave-title"]')!;
-    this.warcampBadgeEl = this.topBar.querySelector('[data-role="warcamp-badge"]')!;
-    this.diffHudEl = this.topBar.querySelector('[data-role="diff-hud"]')!;
-    this.waveSubEl = this.topBar.querySelector('[data-role="wave-sub"]')!;
-    this.waveProgressTrackEl = this.topBar.querySelector('[data-role="wave-prog-track"]')!;
-    this.waveProgressFillEl = this.topBar.querySelector('[data-role="wave-prog-fill"]')!;
-    this.waveRosterRowEl = this.topBar.querySelector('[data-role="wave-roster"]')!;
-    this.startWaveBtn = this.topBar.querySelector('[data-role="start-wave"]')!;
-
-    this.bossBarEl = this.topBar.querySelector('[data-role="boss-banner"]')!;
-    this.bossNameEl = this.topBar.querySelector('[data-role="boss-name"]')!;
-    this.bossArmorEl = this.topBar.querySelector('[data-role="boss-armor"]')!;
-    this.bossHpTextEl = this.topBar.querySelector('[data-role="boss-hp-text"]')!;
-    this.bossHpFillEl = this.topBar.querySelector('[data-role="boss-hp-fill"]')!;
-
-    this.pauseBtn = this.topBar.querySelector('[data-role="pause"]')!;
-    this.speedBtn = this.topBar.querySelector('[data-role="speed"]')!;
-    this.muteBtn = this.topBar.querySelector('[data-role="mute"]')!;
-
-    this.startWaveBtn.addEventListener('click', () => callbacks.onStartWave());
-    this.pauseBtn.addEventListener('click', () => callbacks.onTogglePause());
-    this.speedBtn.addEventListener('click', () => callbacks.onToggleSpeed());
-    this.muteBtn.addEventListener('click', () => callbacks.onToggleMute());
-    this.topBar.querySelector('[data-role="restart"]')!.addEventListener('click', () => callbacks.onRestart());
-    this.topBar.querySelector('[data-role="maps"]')!.addEventListener('click', () => callbacks.onOpenMapSelect());
-
-    // Bottom 4-Spell Medallion Bar
-    this.spellBar = document.createElement('div');
-    this.spellBar.className = 'hud-spell-bar';
-    const buildSpellSlot = (id: SpellId, shortTag: string) => {
-      const def = SPELL_DEFS[id];
-      const el = document.createElement('div');
-      el.className = `spell-slot ready spell-${id}`;
-      el.title = `${def.name} [${def.hotkey}] — ${def.description}`;
-      el.innerHTML = `
-        <span class="spell-shimmer" aria-hidden="true"></span>
-        <span class="spell-hotkey">${def.hotkey}</span>
-        <div class="spell-icon-box">${getSpellIcon(id)}</div>
-        <div class="spell-info">
-          <span class="spell-name">${def.name}</span>
-          <span class="spell-desc">${shortTag}</span>
-        </div>
-        <div class="spell-cd-fill" style="height:0%"></div>
-        <div class="spell-cd-overlay tabular" style="display:none"></div>
-      `;
-      el.addEventListener('click', () => callbacks.onArmSpell(id));
-      this.spellBar.appendChild(el);
-      return {
-        el,
-        fill: el.querySelector('.spell-cd-fill') as HTMLElement,
-        text: el.querySelector('.spell-cd-overlay') as HTMLElement,
-      };
+  private template(): string {
+    const spellBtn = (id: SpellId): string => {
+      const def = SPELLS[id];
+      return `
+        <button id="spell-${id}" class="spell-medallion" data-spell="${id}" type="button" aria-pressed="false" style="--spell-acc:${def.accent}">
+          <span class="sm-key">[${def.hotkey}]</span>
+          <span class="sm-disc">
+            <span class="sm-sweep"></span>
+            <span class="sm-icon">${icon(id)}</span>
+            <span class="sm-cd-text"></span>
+            <span class="sm-armed-tag">Armed</span>
+          </span>
+          <span class="sm-name">${def.name}</span>
+          <span class="sm-desc">${SPELL_BLURBS[id]}</span>
+        </button>`;
     };
 
-    const slots = {} as Record<SpellId, { el: HTMLElement; fill: HTMLElement; text: HTMLElement }>;
-    for (const s of SPELL_ORDER) {
-      slots[s.id] = buildSpellSlot(s.id, s.shortTag);
-    }
-    this.spellSlots = slots;
-    this.root.appendChild(this.spellBar);
+    return `
+      <div id="hud" class="hud hud-hidden">
+        <header class="hud-top">
+          <div class="hud-left panel chamfer">
+            <div id="hud-blood" class="stat blood-stat" title="Blood — spend it on towers and village buildings.">
+              <span class="stat-icon blood-icon">${icon('blood')}</span>
+              <div class="stat-text">
+                <span class="stat-label">Blood</span>
+                <span id="hud-blood-value" class="stat-value">${CORE.startingBlood}</span>
+              </div>
+            </div>
+            <div class="stat-divider"></div>
+            <div id="hud-gate" class="stat gate-stat" title="Village Gate — if it falls, the humans win.">
+              <span class="stat-icon gate-icon">${icon('gate')}</span>
+              <div class="stat-text gate-text">
+                <span class="stat-label">Village Gate <b id="hud-gate-value">${CORE.gateMaxHp} / ${CORE.gateMaxHp}</b></span>
+                <div class="gate-bar"><div id="hud-gate-fill" class="gate-fill" style="width:100%"></div></div>
+              </div>
+            </div>
+          </div>
 
-    this.spellTip = document.createElement('div');
-    this.spellTip.className = 'spell-tip';
-    this.spellTip.style.display = 'none';
-    this.root.appendChild(this.spellTip);
+          <div class="hud-center">
+            <div id="hud-wave-panel" class="wave-panel panel chamfer">
+              <div class="wave-head">
+                <span id="hud-wave-label" class="wave-label">Wave 1 / ${WAVE_COUNT}</span>
+                <span id="hud-diff-badge" class="diff-badge" title="Difficulty"><span class="diff-dot"></span><span class="diff-text" data-ref="diff-text"></span></span>
+                <span id="hud-stage-badge" class="stage-badge">
+                  <span class="stage-dot"></span><span data-ref="stage-text">Scouting Camp</span>
+                </span>
+              </div>
+              <div id="hud-wave-sub" class="wave-sub">The camp awaits your command.</div>
+              <div class="wave-progress"><div id="hud-wave-progress-fill" class="wave-progress-fill"></div></div>
+              <button id="hud-start-wave" class="btn-start" type="button" title="Start the next wave early for bonus Blood (N)">
+                <span class="btn-start-ico">${icon('swords')}</span>
+                <span data-ref="start-main" class="btn-start-main">Start Wave 1</span>
+                <span id="hud-start-bonus" class="btn-start-bonus">+15 Blood</span>
+              </button>
+              <div id="hud-wave-roster" class="wave-roster empty"></div>
+            </div>
+          </div>
 
-    // Bottom-Left Keycap Legend (compact so zero collision at 1280x720)
-    this.hints = document.createElement('div');
-    this.hints.className = 'hud-hints';
-    this.hints.innerHTML = `
-      <div class="hint-row">
-        <span><span class="keycap">WASD</span>Pan</span>
-        <span><span class="keycap">Wheel</span>Zoom</span>
-        <span><span class="keycap">R</span>Center</span>
-      </div>
-      <div class="hint-row">
-        <span><span class="keycap">Space</span>Pause</span>
-        <span><span class="keycap">F</span>1x/2x/3x</span>
-        <span><span class="keycap">M</span>Mute</span>
-      </div>
-      <div class="hint-row">
-        <span><span class="keycap">1-4</span>Spells</span>
-        <span><span class="keycap">N</span>Wave</span>
-        <span><span class="keycap">RMB</span>Drag</span>
+          <div class="hud-right panel chamfer controls">
+            <button id="hud-pause" class="hud-btn" type="button" title="Pause / Resume (Space)" aria-label="Pause or resume">${icon('pause')}</button>
+            <button id="hud-speed" class="hud-btn speed-btn" type="button" title="Toggle 1x / 2x speed (F)" aria-label="Toggle game speed">1x</button>
+            <button id="hud-mute" class="hud-btn" type="button" title="Mute / Unmute (M)" aria-label="Mute or unmute audio">${icon('sound')}</button>
+            <button id="hud-maps" class="hud-btn" type="button" title="Map Select / Title (Esc)" aria-label="Open map select">${icon('map')}</button>
+            <button id="hud-settings" class="hud-btn" type="button" title="Settings" aria-label="Open settings">${icon('settings')}</button>
+          </div>
+        </header>
+
+        <div id="hud-bloodmoon" class="bloodmoon-chip hidden" title="Blood Moon is risen: towers strike faster, humans slow, and kills grant bonus Blood.">
+          <span class="bm-ico">${icon('bloodmoon')}</span>
+          <span class="bm-text"><span class="bm-label">Blood Moon</span><b id="hud-bloodmoon-sec">8.0s</b></span>
+          <span class="bm-bar"><i id="hud-bloodmoon-fill"></i></span>
+        </div>
+
+        <div id="hud-boss" class="boss-bar hidden" role="status" aria-live="polite">
+          <div class="boss-head">
+            <span class="boss-tag">${icon('skull')} Boss</span>
+            <span id="hud-boss-name" class="boss-name"></span>
+            <span id="hud-boss-shield-tag" class="boss-shield-tag">${icon('shield')} <b id="hud-boss-shield-val"></b></span>
+          </div>
+          <div class="boss-track">
+            <span class="boss-orn boss-orn-l"></span>
+            <div class="boss-track-inner">
+              <div id="hud-boss-fill" class="boss-fill"></div>
+              <div id="hud-boss-shield" class="boss-shield"></div>
+              <div class="boss-ticks"></div>
+            </div>
+            <span class="boss-orn boss-orn-r"></span>
+          </div>
+        </div>
+
+        <div class="spell-bar" role="group" aria-label="Vampire spells">
+          ${SPELL_ORDER.map(spellBtn).join('')}
+        </div>
+
+        <div id="hud-toasts" class="hud-toasts" aria-live="polite"></div>
       </div>
     `;
-    this.root.appendChild(this.hints);
-
-    // Toast positioned cleanly above spell bar (never overlaps Wave Card or roster pills)
-    this.toast = document.createElement('div');
-    this.toast.className = 'hud-toast gothic-title';
-    this.root.appendChild(this.toast);
   }
 
-  public showToast(msg: string, duration = 2.6): void {
-    this.toast.innerHTML = `<span class="toast-dot"></span><span>${msg}</span><span class="toast-dot"></span>`;
-    this.toast.classList.remove('visible');
-    void this.toast.offsetWidth;
-    this.toast.classList.add('visible');
-    this.toastTimer = duration;
-  }
+  private bind(): void {
+    this.startBtn.addEventListener('click', () => this.cb.onStartWave());
+    const hover = (show: boolean) => this.cb.onWaveHover(show, this.startBtn);
+    this.startBtn.addEventListener('mouseenter', () => hover(true));
+    this.startBtn.addEventListener('mouseleave', () => hover(false));
+    this.startBtn.addEventListener('focus', () => hover(true));
+    this.startBtn.addEventListener('blur', () => hover(false));
 
-  private renderCivicBuffs(state: GameState): void {
-    let towerDmg = 0;
-    let spellPower = 0;
-    let cdReduction = 0;
-    let gateHeal = 0;
-    let killBlood = 0;
+    this.wavePanel.addEventListener('mouseenter', () => this.cb.onWaveHover(true, this.wavePanel));
+    this.wavePanel.addEventListener('mouseleave', () => this.cb.onWaveHover(false, this.wavePanel));
 
-    for (const b of state.villageBuildings) {
-      if (b.level <= 0) continue;
-      const def = VILLAGE_DEFS[b.type];
-      if (!def) continue;
-      const stats = b.level === 2 ? def.lv2 : def.lv1;
-      if (stats.towerDamageBonus) towerDmg += stats.towerDamageBonus;
-      if (stats.spellPowerBonus) spellPower += stats.spellPowerBonus;
-      if (stats.spellCooldownReduction) cdReduction += stats.spellCooldownReduction;
-      if (stats.gateHealPerWave) gateHeal += stats.gateHealPerWave;
-      if (stats.killBloodBonus) killBlood += stats.killBloodBonus;
-    }
-
-    const pills: string[] = [];
-    if (towerDmg > 0) {
-      pills.push(`<span class="civic-buff-pill buff-dmg">+${Math.round(towerDmg * 100)}% DMG</span>`);
-    }
-    if (spellPower > 0) {
-      pills.push(`<span class="civic-buff-pill buff-spell">+${Math.round(spellPower * 100)}% SPELL</span>`);
-    }
-    if (cdReduction > 0) {
-      pills.push(`<span class="civic-buff-pill buff-cd">-${Math.round(cdReduction * 100)}% CD</span>`);
-    }
-    if (gateHeal > 0) {
-      pills.push(`<span class="civic-buff-pill buff-heal">+${gateHeal} HP/W</span>`);
-    }
-    if (killBlood > 0) {
-      pills.push(`<span class="civic-buff-pill buff-blood">+${Math.round(killBlood * 100)}% BLOOD</span>`);
-    }
-
-    const html = pills.join('');
-    if (html === this.lastCivicHtml) return;
-    this.lastCivicHtml = html;
-    this.civicBuffStripEl.innerHTML = html;
-    this.civicBuffStripEl.style.display = pills.length > 0 ? 'flex' : 'none';
-  }
-
-  private updateBossBar(state: GameState): void {
-    let bossCount = 0;
-    let totalHp = 0;
-    let totalMax = 0;
-    let minArmor = Infinity;
-
-    for (const e of state.enemies) {
-      if (e.isBoss && !e.dead && !e.reachedGate) {
-        bossCount++;
-        totalHp += Math.max(0, e.hp);
-        totalMax += Math.max(1, e.maxHp);
-        const effArmor = Math.max(0, Math.round(e.armor - (e.armorShredTimer > 0 ? e.armorShredAmount : 0)));
-        if (effArmor < minArmor) minArmor = effArmor;
-      }
-    }
-
-    if (bossCount === 0) {
-      this.bossBarEl.style.display = 'none';
-      return;
-    }
-
-    this.bossBarEl.style.display = 'flex';
-    const baseName = ENEMY_STATS.inquisitor.name;
-    const label = bossCount > 1 ? `${baseName} (${bossCount})` : baseName;
-    if (label !== this.lastBossName) {
-      this.lastBossName = label;
-      this.bossNameEl.textContent = label;
-    }
-    const armorSpan = this.bossArmorEl.querySelector('span');
-    if (armorSpan) armorSpan.textContent = `${minArmor === Infinity ? 0 : minArmor}`;
-
-    const pct = Math.max(0, Math.min(100, (totalHp / Math.max(1, totalMax)) * 100));
-    this.bossHpFillEl.style.width = `${pct.toFixed(1)}%`;
-    this.bossHpTextEl.textContent = `${Math.ceil(totalHp)} / ${Math.round(totalMax)}`;
-  }
-
-  public update(state: GameState, armedSpell: SpellId | null, muted: boolean, dt: number): void {
-    const visible = state.phase === 'prep' || state.phase === 'wave';
-    this.topBar.style.display = visible ? 'flex' : 'none';
-    this.spellBar.style.display = visible ? 'flex' : 'none';
-    this.hints.style.display = visible ? 'flex' : 'none';
-
-    if (this.toastTimer > 0) {
-      this.toastTimer -= dt;
-      if (this.toastTimer <= 0) this.toast.classList.remove('visible');
-    }
-
-    if (!visible) {
-      this.spellTip.style.display = 'none';
-      this.bossBarEl.style.display = 'none';
-      return;
-    }
-
-    // Blood counter pulse on gain
-    if (state.blood !== this.lastBlood) {
-      if (this.lastBlood >= 0 && state.blood > this.lastBlood) {
-        this.bloodValEl.classList.remove('pulse');
-        void this.bloodValEl.offsetWidth;
-        this.bloodValEl.classList.add('pulse');
-      }
-      this.lastBlood = state.blood;
-      this.bloodValEl.textContent = String(state.blood);
-    }
-
-    // Gate HP
-    this.gateValEl.textContent = `${state.gateHp}/${state.maxGateHp}`;
-    const hpPct = Math.max(0, Math.min(100, (state.gateHp / Math.max(1, state.maxGateHp)) * 100));
-    this.gateBarFillEl.style.width = `${hpPct}%`;
-    this.gateChipEl.classList.toggle('gate-danger', hpPct <= 36);
-
-    // Civic Buff Strip
-    this.renderCivicBuffs(state);
-
-    // Wave title & Warcamp stage badge + active difficulty pill
-    const waveDef = WAVES[state.waveNumber - 1];
-    this.waveTitleEl.textContent = `Wave ${state.waveNumber} / ${state.totalWaves}`;
-    this.warcampBadgeEl.textContent = WARCAMP_STAGE_NAMES[state.warcampStage];
-    this.warcampBadgeEl.className = `warcamp-badge stage-${state.warcampStage}`;
-    const dm = state.difficultyMultiplier ?? 1.0;
-    this.diffHudEl.textContent = `${dm.toFixed(2)}x`;
-    this.diffHudEl.classList.toggle('diff-hard', dm >= 1.25);
-    this.diffHudEl.classList.toggle('diff-easy', dm < 0.85);
-
-    if (state.phase === 'prep') {
-      this.waveProgressTrackEl.style.display = 'none';
-      this.bossBarEl.style.display = 'none';
-      this.waveSubEl.textContent = waveDef
-        ? `${waveDef.title} — prepare your defenses, then launch.`
-        : 'Prepare your defenses.';
-      this.startWaveBtn.style.display = 'flex';
-      this.waveRosterRowEl.style.display = 'flex';
-
-      const timerTxt = state.prepTimer > 0 ? ` (${Math.ceil(state.prepTimer)}s)` : '';
-      const earlyBadge =
-        state.waveNumber > 1 && state.prepTimer > 0
-          ? `<span class="early-bonus-pill">+Blood</span>`
-          : '';
-      const btnHtml = `<span>Start Wave ${state.waveNumber}${timerTxt}</span>${earlyBadge}`;
-      if (btnHtml !== this.lastStartBtnHtml) {
-        this.lastStartBtnHtml = btnHtml;
-        this.startWaveBtn.innerHTML = btnHtml;
-      }
-
-      const counts = getWavePreviewCounts(
-        state.waveNumber,
-        state.enemyCountScale,
-        state.difficultyMultiplier
-      );
-      const rosterHtml = (Object.keys(counts) as EnemyType[])
-        .map((et) => {
-          const isBoss = et === 'inquisitor' || ENEMY_STATS[et].isBoss;
-          return `<span class="roster-pill${isBoss ? ' boss-pill' : ''}" title="${ENEMY_STATS[et].name}: ${ENEMY_STATS[et].description}">${getEnemyIcon(et)}<span>${counts[et]} ${ENEMY_STATS[et].shortName}</span></span>`;
-        })
-        .join('');
-      if (rosterHtml !== this.lastRosterHtml) {
-        this.lastRosterHtml = rosterHtml;
-        this.waveRosterRowEl.innerHTML = rosterHtml;
-      }
+    this.pauseBtn.addEventListener('click', () => this.cb.onTogglePause());
+    this.speedBtn.addEventListener('click', () => this.cb.onToggleSpeed());
+    this.muteBtn.addEventListener('click', () => this.cb.onToggleMute());
+    this.mapsBtn.addEventListener('click', () => this.cb.onOpenMaps());
+    if (this.cb.onOpenSettings) {
+      this.settingsBtn.addEventListener('click', () => this.cb.onOpenSettings?.());
     } else {
-      // Active wave: show progress bar + remaining count + dynamic Boss HP bar
-      this.startWaveBtn.style.display = 'none';
-      this.waveRosterRowEl.style.display = 'none';
-      this.lastStartBtnHtml = '';
-      this.waveProgressTrackEl.style.display = 'block';
-
-      const total = Math.max(1, state.spawnQueue.length);
-      const unspawned = state.spawnQueue.filter((t) => !t.spawned).length;
-      const alive = state.enemies.length;
-      const remaining = unspawned + alive;
-      const pct = Math.max(0, Math.min(100, ((total - remaining) / total) * 100));
-      this.waveProgressFillEl.style.width = `${pct}%`;
-      this.waveSubEl.textContent = `${waveDef?.title ?? 'Assault'} — ${remaining} remaining`;
-
-      this.updateBossBar(state);
+      this.settingsBtn.classList.add('hidden-cta');
     }
 
-    // Controls: 0 = paused, 1 = 1x, 2 = 2x, 3 = 3x
-    const speed: SimSpeed = state.simSpeed;
-    this.pauseBtn.classList.toggle('active', speed === 0);
-    this.pauseBtn.innerHTML = speed === 0 ? ICONS.play : ICONS.pause;
-
-    this.speedBtn.classList.remove('active', 'speed-2x', 'speed-3x');
-    if (speed === 2) {
-      this.speedBtn.classList.add('active', 'speed-2x');
-      this.speedBtn.textContent = '2x';
-    } else if (speed === 3) {
-      this.speedBtn.classList.add('active', 'speed-3x');
-      this.speedBtn.textContent = '3x';
-    } else {
-      this.speedBtn.textContent = '1x';
+    for (const id of SPELL_ORDER) {
+      const btn = this.spellRefs[id].btn;
+      btn.addEventListener('click', () => this.cb.onArmSpell(id));
+      btn.title = `${SPELLS[id].name} [${SPELLS[id].hotkey}] — ${SPELLS[id].description}`;
     }
+  }
 
-    this.muteBtn.innerHTML = muted ? ICONS.soundOff : ICONS.soundOn;
-    this.muteBtn.classList.toggle('active', muted);
+  /** Clear cached values/animations between matches so a fresh run updates cleanly. */
+  reset(): void {
+    this.lastBlood = -1;
+    this.lastGate = -1;
+    this.lastGateMax = -1;
+    this.lastWaveLabel = '';
+    this.lastStageName = '';
+    this.lastSub = '';
+    this.lastStartLabel = '';
+    this.lastStartBonus = '';
+    this.lastStartVisible = null;
+    this.lastRosterKey = null;
+    this.lastProgress = -1;
+    this.lastPaused = null;
+    this.lastSpeed = 0;
+    this.lastMuted = null;
+    this.armedInit = false;
+    for (const id of SPELL_ORDER) {
+      this.armed[id] = false;
+      this.spellReady[id] = null;
+      this.spellCooling[id] = null;
+      this.spellEnded[id] = null;
+      this.spellCdSec[id] = -1;
+      this.spellCdFrac[id] = -1;
+    }
+    this.lastDiffInit = false;
+    this.diffVisible = false;
+    this.lastDiffName = '';
+    this.lastDiffAccent = '';
+    this.bossVisible = null;
+    this.lastBossName = '';
+    this.lastBossHp = -1;
+    this.lastBossShield = -1;
+    this.lastBossShieldTag = '';
+    this.lastMoonVisible = null;
+    this.lastMoonSec = '';
+    this.lastMoonFrac = -1;
 
-    // 4-Spell Bar
-    for (const s of SPELL_ORDER) {
-      const sState = state.spells[s.id];
-      const slot = this.spellSlots[s.id];
-      if (!sState) {
-        slot.el.style.display = 'none';
-        continue;
+    this.roster.innerHTML = '';
+    this.roster.classList.add('empty');
+    this.toasts.innerHTML = '';
+    this.bloodBox.classList.remove('pulse');
+    this.gateBox.classList.remove('hit');
+    this.diffBadge.classList.remove('on');
+    this.bossBar.classList.add('hidden');
+    this.bossBar.classList.remove('enter');
+    this.bossBar.style.setProperty('--boss-hp', '1');
+    this.bossBar.style.setProperty('--boss-shield', '0');
+    this.bossFill.classList.remove('low');
+    this.bossShield.classList.remove('on');
+    this.bossShieldTag.classList.remove('on');
+    this.el.classList.remove('boss-on');
+    this.bloodmoonChip.classList.add('hidden');
+    for (const id of SPELL_ORDER) {
+      const { btn, cdText } = this.spellRefs[id];
+      btn.classList.remove('ready', 'cooling', 'armed', 'ended');
+      btn.setAttribute('aria-pressed', 'false');
+      btn.style.setProperty('--cd', '0');
+      cdText.textContent = '';
+    }
+  }
+
+  show(): void {
+    this.el.classList.remove('hud-hidden');
+  }
+
+  hide(): void {
+    this.el.classList.add('hud-hidden');
+  }
+
+  setHidden(hidden: boolean): void {
+    this.el.classList.toggle('hud-hidden', hidden);
+  }
+
+  /** Update the HUD from simulation + UI state. Cheap when nothing changed. */
+  update(state: GameState, ui: HudUiState): void {
+    /* ---- Blood ---- */
+    const blood = Math.floor(state.blood);
+    if (blood !== this.lastBlood) {
+      if (this.lastBlood >= 0 && blood > this.lastBlood) {
+        this.bloodBox.classList.remove('pulse');
+        // Force reflow so the pulse animation restarts.
+        void this.bloodBox.offsetWidth;
+        this.bloodBox.classList.add('pulse');
       }
-      slot.el.style.display = 'flex';
-      const ready = sState.cooldownRemaining <= 0.001;
-      const isArmed = armedSpell === s.id;
-      slot.el.classList.toggle('ready', ready);
-      slot.el.classList.toggle('cooling', !ready);
-      slot.el.classList.toggle('armed', isArmed);
+      this.bloodValue.textContent = String(blood);
+      this.lastBlood = blood;
+    }
 
-      if (ready) {
-        slot.fill.style.height = '0%';
-        slot.text.style.display = 'none';
+    /* ---- Gate HP (max comes from state, never hardcoded) ---- */
+    const hp = Math.max(0, state.gateHp);
+    const gateMax = Math.max(1, state.gateMaxHp);
+    if (hp !== this.lastGate || gateMax !== this.lastGateMax) {
+      this.gateValue.textContent = `${Math.round(hp)} / ${Math.round(gateMax)}`;
+      const frac = clamp01(hp / gateMax);
+      this.gateFill.style.width = `${(frac * 100).toFixed(1)}%`;
+      this.gateFill.classList.toggle('mid', frac <= 0.6 && frac > 0.25);
+      this.gateFill.classList.toggle('low', frac <= 0.25);
+      if (this.lastGate >= 0 && hp < this.lastGate) {
+        this.gateBox.classList.remove('hit');
+        void this.gateBox.offsetWidth;
+        this.gateBox.classList.add('hit');
+      }
+      this.lastGate = hp;
+      this.lastGateMax = gateMax;
+    }
+
+    /* ---- Wave headline ---- */
+    const waveNum = Math.min(Math.max(1, state.waveIndex + 1), WAVE_COUNT);
+    const waveLabel = `Wave ${waveNum} / ${WAVE_COUNT}`;
+    if (waveLabel !== this.lastWaveLabel) {
+      this.waveLabel.textContent = waveLabel;
+      this.lastWaveLabel = waveLabel;
+    }
+
+    /* ---- Difficulty badge (hidden by default) ---- */
+    const diffName = (ui.difficultyName ?? '').trim();
+    if (!this.lastDiffInit || diffName !== this.lastDiffName) {
+      this.diffText.textContent = diffName;
+      this.lastDiffName = diffName;
+    }
+    const diffVisible = diffName.length > 0;
+    if (!this.lastDiffInit || diffVisible !== this.diffVisible) {
+      this.diffBadge.classList.toggle('on', diffVisible);
+      this.diffBadge.classList.toggle('hidden-cta', !diffVisible);
+      this.diffBadge.setAttribute('aria-hidden', diffVisible ? 'false' : 'true');
+      this.diffVisible = diffVisible;
+    }
+    if (diffVisible) {
+      const accent = ui.difficultyAccent || '#ffd166';
+      if (accent !== this.lastDiffAccent) {
+        this.diffBadge.style.setProperty('--diff-acc', accent);
+        this.diffBadge.title = `${diffName} difficulty`;
+        this.lastDiffAccent = accent;
+      }
+    }
+    this.lastDiffInit = true;
+
+    /* ---- Warcamp stage badge ---- */
+    const stageName = warcampStageName(state.warcampStage);
+    if (stageName !== this.lastStageName) {
+      this.stageBadge.classList.remove('stage-1', 'stage-2', 'stage-3');
+      this.stageBadge.classList.add(`stage-${state.warcampStage}`);
+      this.stageBadge.title = `${stageName} — ${warcampStageSubtitle(state.warcampStage)} (hover the warcamp to inspect the upcoming wave)`;
+      this.stageText.textContent = stageName;
+      this.lastStageName = stageName;
+    }
+
+    /* ---- Wave sub-line ---- */
+    const interwave = state.phase === 'interwave';
+    const def = waveDef(waveNum);
+    let sub: string;
+    if (interwave) {
+      if (state.waveIndex === 0) {
+        sub = `${def.title} — place your towers, then start when ready.`;
+      } else if (state.prepTimer > 0.05) {
+        sub = `${def.title} marches in ${state.prepTimer.toFixed(1)}s — start early for bonus Blood.`;
       } else {
-        const pct = Math.min(100, (sState.cooldownRemaining / Math.max(1, sState.maxCooldown)) * 100);
-        slot.fill.style.height = `${pct}%`;
-        slot.text.style.display = 'flex';
-        slot.text.textContent = `${Math.ceil(sState.cooldownRemaining)}s`;
+        sub = `${def.title} marches now...`;
+      }
+    } else if (state.phase === 'wave') {
+      const alive = state.enemies.length;
+      const spawnedLeft = state.spawnQueue.length - state.spawnCursor;
+      sub = spawnedLeft > 0 ? `${def.title} — ${alive} on the road, more coming` : `${def.title} — ${alive} remaining`;
+    } else {
+      sub = def.title;
+    }
+    if (sub !== this.lastSub) {
+      this.waveSub.textContent = sub;
+      this.lastSub = sub;
+    }
+
+    /* ---- Start Wave CTA ---- */
+    const showStart = interwave;
+    if (showStart !== this.lastStartVisible) {
+      this.startBtn.classList.toggle('hidden-cta', !showStart);
+      this.startBtn.tabIndex = showStart ? 0 : -1;
+      this.lastStartVisible = showStart;
+    }
+    if (showStart) {
+      const label = `Start Wave ${waveNum}`;
+      if (label !== this.lastStartLabel) {
+        this.startMain.textContent = label;
+        this.lastStartLabel = label;
+      }
+      let bonusText = '';
+      if (state.waveIndex === 0) bonusText = `+${CORE.idleEarlyBonus} Blood`;
+      else if (state.prepTimer > 0.05) {
+        const frac = Math.min(1, state.prepTimer / Math.max(0.01, state.prepDuration));
+        bonusText = `+${Math.max(1, Math.min(CORE.maxPrepBonus, Math.ceil(CORE.maxPrepBonus * frac)))} Blood`;
+      }
+      if (bonusText !== this.lastStartBonus) {
+        this.startBonus.textContent = bonusText;
+        this.startBonus.classList.toggle('hidden-cta', bonusText === '');
+        this.lastStartBonus = bonusText;
       }
     }
 
-    if (armedSpell) {
-      const def = SPELL_DEFS[armedSpell];
-      this.spellTip.style.display = 'block';
-      this.spellTip.textContent = `${def.name}: Click battlefield to cast · Right-click or Esc to cancel`;
-    } else {
-      this.spellTip.style.display = 'none';
+    /* ---- Upcoming roster badges (interwave only) ---- */
+    const rosterKey = interwave ? String(waveNum) : '';
+    if (rosterKey !== this.lastRosterKey) {
+      this.lastRosterKey = rosterKey;
+      if (interwave) {
+        this.roster.classList.remove('empty');
+        this.roster.innerHTML = waveRosterHtml(waveNum);
+      } else {
+        this.roster.innerHTML = '';
+        this.roster.classList.add('empty');
+      }
+    }
+
+    /* ---- Wave progress ---- */
+    let progress = 0;
+    if (state.phase === 'wave' && state.spawnQueue.length > 0) {
+      const total = state.spawnQueue.length;
+      const cleared = Math.max(0, state.spawnCursor - state.enemies.length);
+      progress = clamp01(cleared / total);
+    } else if (interwave && state.waveIndex > 0) {
+      progress = clamp01(1 - state.prepTimer / Math.max(0.01, state.prepDuration));
+    } else if (state.phase === 'victory') {
+      progress = 1;
+    }
+    if (Math.abs(progress - this.lastProgress) > 0.002) {
+      this.progressFill.style.width = `${(progress * 100).toFixed(1)}%`;
+      this.lastProgress = progress;
+    }
+
+    /* ---- Blood Moon chip ---- */
+    const moonFracRaw = ui.bloodMoonFrac ?? 0;
+    const moonVisible = moonFracRaw > 0;
+    if (moonVisible !== this.lastMoonVisible) {
+      this.bloodmoonChip.classList.toggle('hidden', !moonVisible);
+      this.lastMoonVisible = moonVisible;
+    }
+    if (moonVisible) {
+      const frac = clamp01(moonFracRaw);
+      if (Math.abs(frac - this.lastMoonFrac) > 0.004) {
+        this.bloodmoonFill.style.width = `${(frac * 100).toFixed(1)}%`;
+        this.lastMoonFrac = frac;
+      }
+      let remaining: number;
+      if (state.bloodMoonUntil > 0) {
+        remaining = Math.max(0, state.bloodMoonUntil - state.clock);
+      } else {
+        const totalDur = SPELL_BLOODMOON.duration + (state.meta?.bloodMoonDuration ?? 0);
+        remaining = frac * totalDur;
+      }
+      const secText = `${remaining.toFixed(1)}s`;
+      if (secText !== this.lastMoonSec) {
+        this.bloodmoonSec.textContent = secText;
+        this.lastMoonSec = secText;
+      }
+    }
+
+    /* ---- Boss bar ---- */
+    const bossName = (ui.bossName ?? '').trim();
+    const bossVisible = bossName.length > 0;
+    if (bossVisible !== this.bossVisible) {
+      this.bossBar.classList.toggle('hidden', !bossVisible);
+      this.el.classList.toggle('boss-on', bossVisible);
+      if (bossVisible) {
+        // Restart the entrance animation every time a boss walks onto the field.
+        this.bossBar.classList.remove('enter');
+        void this.bossBar.offsetWidth;
+        this.bossBar.classList.add('enter');
+      } else {
+        this.bossBar.classList.remove('enter');
+      }
+      this.bossVisible = bossVisible;
+    }
+    if (bossVisible) {
+      if (bossName !== this.lastBossName) {
+        this.bossName.textContent = bossName;
+        this.lastBossName = bossName;
+      }
+      const bossHp = clamp01(ui.bossHpFrac ?? 1);
+      if (Math.abs(bossHp - this.lastBossHp) > 0.0015) {
+        this.bossFill.style.width = `${(bossHp * 100).toFixed(1)}%`;
+        this.bossFill.classList.toggle('low', bossHp <= 0.25);
+        this.bossBar.style.setProperty('--boss-hp', bossHp.toFixed(4));
+        this.lastBossHp = bossHp;
+      }
+      const shield = clamp01(ui.bossShieldFrac ?? 0);
+      if (Math.abs(shield - this.lastBossShield) > 0.0015) {
+        this.bossBar.style.setProperty('--boss-shield', shield.toFixed(4));
+        this.bossShield.classList.toggle('on', shield > 0.002);
+        this.lastBossShield = shield;
+      }
+      const shieldTag = shield > 0.002 ? `Shield ${Math.round(shield * 100)}%` : '';
+      if (shieldTag !== this.lastBossShieldTag) {
+        this.bossShieldTag.classList.toggle('on', shieldTag !== '');
+        this.bossShieldVal.textContent = shieldTag;
+        this.lastBossShieldTag = shieldTag;
+      }
+    }
+
+    /* ---- Controls ---- */
+    const paused = !!ui.paused;
+    if (paused !== this.lastPaused) {
+      this.pauseBtn.classList.toggle('active-crimson', paused);
+      this.pauseBtn.innerHTML = paused ? icon('play') : icon('pause');
+      this.pauseBtn.title = paused ? 'Resume (Space)' : 'Pause (Space)';
+      this.pauseBtn.setAttribute('aria-label', paused ? 'Resume battle' : 'Pause battle');
+      this.pauseBtn.setAttribute('aria-pressed', paused ? 'true' : 'false');
+      this.lastPaused = paused;
+    }
+    if (ui.speed !== this.lastSpeed) {
+      this.speedBtn.textContent = ui.speed === 2 ? '2x' : '1x';
+      this.speedBtn.classList.toggle('active-gold', ui.speed === 2);
+      this.speedBtn.setAttribute('aria-label', `Game speed ${ui.speed}x`);
+      this.lastSpeed = ui.speed;
+    }
+    const muted = !!ui.muted;
+    if (muted !== this.lastMuted) {
+      this.muteBtn.innerHTML = muted ? icon('mute') : icon('sound');
+      this.muteBtn.classList.toggle('active-crimson', muted);
+      this.muteBtn.title = muted ? 'Unmute (M)' : 'Mute (M)';
+      this.muteBtn.setAttribute('aria-label', muted ? 'Unmute audio' : 'Mute audio');
+      this.muteBtn.setAttribute('aria-pressed', muted ? 'true' : 'false');
+      this.lastMuted = muted;
+    }
+
+    /* ---- Spell medallions ---- */
+    this.applyArmed(ui.armedSpell ?? null);
+    const ended = state.phase === 'defeat' || state.phase === 'victory';
+    for (const id of SPELL_ORDER) {
+      const { btn, cdText } = this.spellRefs[id];
+      const s = state.spells[id];
+      const cooling = s.cooldown > 0;
+      const ready = !cooling && !ended;
+      if (ready !== this.spellReady[id]) {
+        btn.classList.toggle('ready', ready);
+        this.spellReady[id] = ready;
+      }
+      if (cooling !== this.spellCooling[id]) {
+        btn.classList.toggle('cooling', cooling);
+        this.spellCooling[id] = cooling;
+      }
+      if (ended !== this.spellEnded[id]) {
+        btn.classList.toggle('ended', ended);
+        btn.setAttribute('aria-disabled', ended ? 'true' : 'false');
+        this.spellEnded[id] = ended;
+      }
+      const frac = cooling ? clamp01(s.cooldown / Math.max(0.01, s.cooldownMax)) : 0;
+      if (cooling !== (this.spellCdFrac[id] >= 0) || Math.abs(frac - Math.max(0, this.spellCdFrac[id])) > 0.003) {
+        btn.style.setProperty('--cd', frac.toFixed(3));
+        this.spellCdFrac[id] = frac;
+      }
+      const sec = cooling ? Math.ceil(s.cooldown) : 0;
+      if (sec !== this.spellCdSec[id]) {
+        cdText.textContent = sec > 0 ? String(sec) : '';
+        this.spellCdSec[id] = sec;
+      }
     }
   }
 
-  public dispose(): void {
-    this.topBar.remove();
-    this.spellBar.remove();
-    this.spellTip.remove();
-    this.hints.remove();
-    this.toast.remove();
+  /** Toggle armed state on the medallions without a full update pass. */
+  private applyArmed(spell: SpellId | null): void {
+    const next = spell ?? null;
+    for (const id of SPELL_ORDER) {
+      const armed = next === id;
+      if (!this.armedInit || armed !== this.armed[id]) {
+        const btn = this.spellRefs[id].btn;
+        btn.classList.toggle('armed', armed);
+        btn.setAttribute('aria-pressed', armed ? 'true' : 'false');
+        this.armed[id] = armed;
+      }
+    }
+    this.armedInit = true;
   }
+
+  setSpellArmed(spell: SpellId | null): void {
+    this.applyArmed(spell);
+  }
+
+  toast(text: string, kind: string = 'info'): void {
+    const box = this.toasts;
+    if (!box) return;
+    const safeKind = TOAST_KINDS.has(kind) ? kind : 'info';
+    while (box.children.length >= 4) box.removeChild(box.firstElementChild!);
+    const t = document.createElement('div');
+    t.className = `hud-toast toast-${safeKind}`;
+    t.setAttribute('role', 'status');
+    const ico = document.createElement('span');
+    ico.className = 'toast-ico';
+    ico.innerHTML = icon(TOAST_ICONS[safeKind] ?? 'info');
+    const label = document.createElement('span');
+    label.className = 'toast-text';
+    label.textContent = text;
+    t.appendChild(ico);
+    t.appendChild(label);
+    box.appendChild(t);
+    window.setTimeout(() => {
+      if (t.isConnected) {
+        t.classList.add('out');
+        window.setTimeout(() => t.remove(), 380);
+      }
+    }, 3200);
+  }
+
+  destroy(): void {
+    this.root.innerHTML = '';
+  }
+}
+
+/**
+ * Compact upcoming-wave roster: enemy icon badges with counts, a dedicated
+ * boss badge for wave 10 (boss waves), and variant hint chips. Shared by the
+ * HUD wave panel and the warcamp hover card.
+ */
+export function waveRosterHtml(waveNumber: number): string {
+  const n = Math.max(1, Math.min(WAVE_COUNT, Math.floor(Number(waveNumber)) || 1));
+  const comp = waveComposition(n);
+  const def = waveDef(n);
+  const total = waveTotalCount(n);
+  const badges: string[] = [];
+  const forcedVariants = new Map<EnemyVariant, number>();
+
+  for (const g of def.groups) {
+    if (g.variant && g.variant !== 'normal') {
+      forcedVariants.set(g.variant, (forcedVariants.get(g.variant) ?? 0) + g.count);
+    }
+  }
+
+  let hasBoss = false;
+  for (const { type, count } of comp) {
+    const e = ENEMIES[type];
+    const tip = `${e.name} ×${count} — ${e.role}${e.armor > 0 ? ` · ${e.armor} armor` : ''}`;
+    if (e.boss) {
+      hasBoss = true;
+      badges.push(
+        `<span class="wr-badge wr-boss" style="--acc:${e.accent}" title="${escapeHtml(tip)} (BOSS)">${icon(type)}<b>Boss</b></span>`,
+      );
+    } else {
+      const cls = [count >= 8 ? 'swarm' : '', e.armor >= 4 ? 'armored' : ''].filter(Boolean).join(' ');
+      badges.push(
+        `<span class="wr-badge ${cls}" style="--acc:${e.accent}" title="${escapeHtml(tip)}">${icon(type)}<b>×${count}</b></span>`,
+      );
+    }
+  }
+
+  const hints: string[] = [];
+  if (forcedVariants.size > 0) {
+    for (const [v, count] of forcedVariants) {
+      const vd = ENEMY_VARIANTS[v];
+      const tip = `${vd.name} champions ×${count}: +${Math.round((vd.hpMul - 1) * 100)}% HP, +${vd.armorBonus} armor, +${Math.round((vd.bloodMul - 1) * 100)}% Blood.`;
+      hints.push(
+        `<span class="wr-badge wr-variant" style="--acc:${vd.accent}" title="${escapeHtml(tip)}">${icon('crown')}<b>${count} ${vd.name}</b></span>`,
+      );
+    }
+  } else {
+    hints.push(
+      `<span class="wr-badge wr-variant wr-variant-hint" style="--acc:#c45bff" title="Veteran champions (+35% HP, +1 armor, +15% Blood) and Elite champions (+80% HP, +3 armor, +8% speed, +30% Blood) can reinforce this wave — more on higher difficulties.">${icon('crown')}<b>Champions</b></span>`,
+    );
+  }
+  if (n === WAVE_COUNT || hasBoss) {
+    hints.push(
+      `<span class="wr-badge wr-boss-hint" style="--acc:#ffd166" title="Boss Wave — the Grand Inquisitor commands the entire crusade. Silence his auras with Blood Mist and time Blood Moon and Crimson Swoop for the final stand.">${icon('flame')}<b>Boss Wave</b></span>`,
+    );
+  }
+
+  return `<div class="wr-roster" data-wave="${n}" data-total="${total}" aria-label="${escapeHtml(def.title)} — ${total} humans">${badges.join('')}${hints.join('')}</div>`;
 }

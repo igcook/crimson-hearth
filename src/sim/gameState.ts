@@ -1,354 +1,328 @@
-import { GAME_CONFIG, SPELL_DEFS, TOWER_DEFS, VILLAGE_DEFS, WAVES } from '../data/balance';
+import {
+  BUILDINGS,
+  CORE,
+  SPELLS,
+  SPELL_ORDER,
+  TOWERS,
+  nextTargetingMode,
+  stagingRosterForWave,
+  towerSellValue,
+  warcampStageForWave,
+} from '../data/balance';
+import { resolveDifficulty } from '../data/difficulty';
+import { ZERO_META_BONUSES } from '../types';
 import type {
+  BuildingType,
+  GameEvent,
   GameState,
   MapDefinition,
-  TargetingMode,
-  TowerEntity,
-  TowerLevelStats,
+  MetaBonuses,
+  ResolvedDifficulty,
+  SpellState,
+  SpellId,
+  TowerBranch,
+  TowerState,
   TowerType,
-  VillageBuildingEntity,
 } from '../types';
+import { updateCombat } from './combat';
+import { refreshSpellCooldownMaxes, updateSpells } from './spells';
+import { finalizeWaveIfDone, updateWaveSpawning } from './waveManager';
 
-export const TARGETING_ORDER: TargetingMode[] = ['FIRST', 'STRONGEST', 'WEAKEST', 'DISRUPTOR'];
+export const FIXED_DT = 1 / 60;
 
-export interface DifficultyModifiers {
-  multiplier: number;
-  countMult: number;
-  spawnIntervalMult: number;
-  hpMult: number;
-  speedMult: number;
-  startingBlood: number;
-  armorBonus: number;
-  tierLabel: string;
+export interface BuildResult {
+  ok: boolean;
+  reason?: string;
 }
 
-export function computeDifficultyModifiers(sliderMult: number): DifficultyModifiers {
-  const multiplier = Math.round(Math.max(0.6, Math.min(2.0, sliderMult)) * 100) / 100;
-  const countMult = Number(Math.max(0.55, Math.min(2.6, 1 + (multiplier - 1) * 1.45)).toFixed(2));
-  const spawnIntervalMult = Number(
-    Math.max(0.45, Math.min(1.3, 1 / Math.pow(countMult, 0.72))).toFixed(3)
-  );
-  const hpMult = Number(Math.max(0.84, Math.min(1.35, 1 + (multiplier - 1) * 0.3)).toFixed(2));
-  const speedMult = Number(Math.max(0.92, Math.min(1.12, 1 + (multiplier - 1) * 0.1)).toFixed(2));
-  const startingBlood = Math.round(
-    Math.max(200, Math.min(290, GAME_CONFIG.STARTING_BLOOD * (1 - (multiplier - 1) * 0.12)))
-  );
-  const armorBonus =
-    multiplier >= 1.65 ? 2 : multiplier >= 1.25 ? 1 : multiplier <= 0.75 ? -1 : 0;
-  const tierLabel =
-    multiplier < 0.85
-      ? 'Novice'
-      : multiplier <= 1.1
-      ? 'Standard'
-      : multiplier < 1.35
-      ? 'Veteran'
-      : multiplier < 1.7
-      ? 'Bloodmoon'
-      : 'Eternal Night';
-  return {
-    multiplier,
-    countMult,
-    spawnIntervalMult,
-    hpMult,
-    speedMult,
-    startingBlood,
-    armorBonus,
-    tierLabel,
-  };
+export interface GameStartOptions {
+  difficulty?: ResolvedDifficulty;
+  meta?: MetaBonuses;
 }
 
-export function createInitialGameState(
-  map: MapDefinition,
-  startInTitle = false,
-  difficultyMultiplier = 1.0
-): GameState {
-  const mods = computeDifficultyModifiers(difficultyMultiplier);
-  const villageBuildings: VillageBuildingEntity[] = map.villagePlots.map((p) => ({
-    plotId: p.id,
-    type: p.buildingType,
-    x: p.x,
-    z: p.z,
-    rotationY: p.rotationY ?? 0,
-    level: 0,
-    totalInvested: 0,
-  }));
+function fail(state: GameState, reason: string): BuildResult {
+  state.events.push({ type: 'towerDenied', reason });
+  return { ok: false, reason };
+}
 
-  return {
-    mapId: map.id,
-    difficultyScale: Number((map.difficultyScale * mods.hpMult).toFixed(3)),
-    difficultyMultiplier: mods.multiplier,
-    enemyCountScale: mods.countMult,
-    enemySpeedScale: mods.speedMult,
-    enemyArmorBonus: mods.armorBonus,
-    phase: startInTitle ? 'title' : 'prep',
-    simSpeed: 1,
-    elapsedTime: 0,
-    blood: mods.startingBlood,
-    gateHp: GAME_CONFIG.MAX_GATE_HP,
-    maxGateHp: GAME_CONFIG.MAX_GATE_HP,
-    waveNumber: 1,
-    totalWaves: WAVES.length,
-    waveTimer: 0,
-    prepTimer: GAME_CONFIG.FIRST_WAVE_PREP_IDLE ? -1 : WAVES[0].prepTime,
-    warcampStage: 1,
-    towers: [],
-    villageBuildings,
-    enemies: [],
-    projectiles: [],
-    groundZones: [],
-    spells: {
-      blood_mist: {
-        id: 'blood_mist',
-        cooldownRemaining: 0,
-        maxCooldown: SPELL_DEFS.blood_mist.cooldown,
-      },
-      crimson_swoop: {
-        id: 'crimson_swoop',
-        cooldownRemaining: 0,
-        maxCooldown: SPELL_DEFS.crimson_swoop.cooldown,
-      },
-      blood_eclipse: {
-        id: 'blood_eclipse',
-        cooldownRemaining: 0,
-        maxCooldown: SPELL_DEFS.blood_eclipse.cooldown,
-      },
-      coven_verdict: {
-        id: 'coven_verdict',
-        cooldownRemaining: 0,
-        maxCooldown: SPELL_DEFS.coven_verdict.cooldown,
-      },
-    },
+/** Apply a fractional discount with sensible rounding (never free). */
+function applyDiscount(base: number, discount: number): number {
+  const clamped = Math.max(0, Math.min(1, discount || 0));
+  return Math.max(1, Math.round(base * (1 - clamped)));
+}
+
+/** Fresh deterministic match state for a map (defaults: Nightfall/Normal difficulty + zero meta). */
+export function createGameState(map: MapDefinition, opts: GameStartOptions = {}): GameState {
+  const difficulty: ResolvedDifficulty = opts.difficulty
+    ? { ...opts.difficulty, mods: { ...opts.difficulty.mods } }
+    : resolveDifficulty('normal');
+  const meta: MetaBonuses = opts.meta ? { ...ZERO_META_BONUSES, ...opts.meta } : { ...ZERO_META_BONUSES };
+  const mods = difficulty.mods;
+  const gateMaxHp = Math.max(1, Math.round(CORE.gateMaxHp * mods.gateHpMul + meta.gateMaxHp));
+  const startingBlood = Math.round(CORE.startingBlood * mods.startBloodMul) + meta.startBlood;
+
+  const spells = {} as Record<SpellId, SpellState>;
+  for (const id of SPELL_ORDER) {
+    spells[id] = { cooldown: 0, cooldownMax: SPELLS[id].cooldown };
+  }
+
+  const state: GameState = {
+    map,
+    blood: startingBlood,
+    gateHp: gateMaxHp,
+    gateMaxHp,
+    phase: 'interwave',
+    waveIndex: 0,
+    prepTimer: 0,
+    prepDuration: mods.prepTime,
+    waveTime: 0,
     spawnQueue: [],
-    stagingUnits: [],
+    spawnCursor: 0,
+    enemies: [],
+    towers: [],
+    buildings: map.villagePlots.map((vp) => ({
+      plotId: vp.id,
+      type: vp.buildingType,
+      level: 0 as const,
+      invested: 0,
+    })),
+    projectiles: [],
+    zones: [],
+    spells,
+    warcampStage: warcampStageForWave(1),
     nextEntityId: 1,
+    nextProjectileId: 1,
+    time: 0,
+    clock: 0,
     stats: {
       kills: 0,
       executions: 0,
-      spellsCast: 0,
       bloodEarned: 0,
+      bloodSpent: 0,
+      leaks: 0,
+      towersBuilt: 0,
+      wavesCleared: 0,
+      timePlayed: 0,
       damageDealt: 0,
-      gateHitsTaken: 0,
+      bossesKilled: 0,
+      elitesKilled: 0,
     },
     events: [],
+    laneCounter: 0,
+    activeMiasmaPools: 0,
+    stagingRoster: stagingRosterForWave(1),
+    lastEarlyBonus: 0,
+    difficulty,
+    meta,
+    bloodMoonUntil: 0,
+    bossId: null,
   };
+  refreshSpellCooldownMaxes(state);
+  return state;
 }
 
-export function getTowerStats(tower: TowerEntity): TowerLevelStats {
-  const def = TOWER_DEFS[tower.type];
-  if (tower.tier === 1) return def.lv1;
-  if (tower.tier === 2) return def.lv2;
-  return tower.branch === 'B' ? def.branchB : def.branchA;
+export function drainEvents(state: GameState): GameEvent[] {
+  if (state.events.length === 0) return [];
+  const out = state.events;
+  state.events = [];
+  return out;
 }
 
-export function getKillBloodMultiplier(state: GameState): number {
-  let mult = 1.0;
-  for (const b of state.villageBuildings) {
-    if (b.level <= 0) continue;
-    const stats = b.level === 2 ? VILLAGE_DEFS[b.type].lv2 : VILLAGE_DEFS[b.type].lv1;
-    if (stats.killBloodBonus) mult += stats.killBloodBonus;
+/**
+ * One fixed simulation step. Rendering is entirely decoupled: the renderer
+ * reads this mutated state + the drained event list.
+ */
+export function stepSim(state: GameState, dt: number = FIXED_DT): void {
+  state.time += dt;
+  if (state.phase === 'defeat' || state.phase === 'victory') return;
+  state.clock += dt;
+  state.stats.timePlayed += dt;
+
+  updateWaveSpawning(state, dt);
+  updateCombat(state, dt);
+  updateSpells(state, dt);
+
+  finalizeWaveIfDone(state);
+}
+
+/* ------------------------------------------------------------------ */
+/* Blood helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+export function gainBlood(state: GameState, amount: number): void {
+  if (amount <= 0) return;
+  state.blood += amount;
+  state.stats.bloodEarned += amount;
+}
+
+function spendBlood(state: GameState, amount: number): boolean {
+  if (state.blood < amount) return false;
+  state.blood -= amount;
+  state.stats.bloodSpent += amount;
+  return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tower economy                                                       */
+/* ------------------------------------------------------------------ */
+
+export function getTower(state: GameState, towerId: string): TowerState | undefined {
+  return state.towers.find((t) => t.id === towerId);
+}
+
+export function towerAtPlot(state: GameState, plotId: string): TowerState | undefined {
+  return state.towers.find((t) => t.plotId === plotId);
+}
+
+/** Blood cost to build a fresh tower after Codex build discount. */
+export function towerBuildCost(state: GameState, type: TowerType): number {
+  return applyDiscount(TOWERS[type].levels.lv1.cost, state.meta.buildDiscount);
+}
+
+/** Upgrade cost (lv1→lv2, or lv2→branch) after Codex upgrade discount; null when maxed. */
+export function towerUpgradeCost(state: GameState, tower: TowerState, branch?: TowerBranch): number | null {
+  if (tower.level === 3) return null;
+  const levels = TOWERS[tower.type].levels;
+  let base: number;
+  if (tower.level === 1) {
+    base = levels.lv2.cost;
+  } else {
+    const b = branch ?? 'A';
+    base = b === 'B' ? levels.branchB.level.cost : levels.branchA.level.cost;
   }
-  if (state.enemyCountScale > 1) {
-    mult *= Math.max(0.62, 1 / Math.pow(state.enemyCountScale, 0.55));
-  }
-  return mult;
+  return applyDiscount(base, state.meta.upgradeDiscount);
 }
 
-export function getSpellCooldownMultiplier(state: GameState): number {
-  let reduction = 0;
-  for (const b of state.villageBuildings) {
-    if (b.level <= 0) continue;
-    const stats = b.level === 2 ? VILLAGE_DEFS[b.type].lv2 : VILLAGE_DEFS[b.type].lv1;
-    if (stats.spellCooldownReduction) reduction += stats.spellCooldownReduction;
-  }
-  return Math.max(0.5, 1.0 - reduction);
+/** Blood refunded when selling a tower (floor of invested × effective refund rate). */
+export function towerSellQuote(state: GameState, tower: TowerState): number {
+  const rate = Math.max(0, CORE.sellRefundRate + (state.meta.sellRateBonus ?? 0));
+  return towerSellValue(tower, rate);
 }
 
-export function getTowerDamageMultiplier(state: GameState): number {
-  let bonus = 0;
-  for (const b of state.villageBuildings) {
-    if (b.level <= 0) continue;
-    const stats = b.level === 2 ? VILLAGE_DEFS[b.type].lv2 : VILLAGE_DEFS[b.type].lv1;
-    if (stats.towerDamageBonus) bonus += stats.towerDamageBonus;
-  }
-  return 1.0 + bonus;
-}
+export function buildTower(state: GameState, plotId: string, type: TowerType): BuildResult {
+  if (state.phase === 'defeat' || state.phase === 'victory') return fail(state, 'The battle is over.');
+  const plot = state.map.towerPlots.find((p) => p.id === plotId);
+  if (!plot) return fail(state, 'Unknown tower plot.');
+  if (towerAtPlot(state, plotId)) return fail(state, 'This plot already holds a tower.');
+  const cost = towerBuildCost(state, type);
+  if (state.blood < cost) return fail(state, `Not enough Blood (need ${cost}).`);
+  if (!spendBlood(state, cost)) return fail(state, `Not enough Blood (need ${cost}).`);
 
-export function getSpellPowerMultiplier(state: GameState): number {
-  let bonus = 0;
-  for (const b of state.villageBuildings) {
-    if (b.level <= 0) continue;
-    const stats = b.level === 2 ? VILLAGE_DEFS[b.type].lv2 : VILLAGE_DEFS[b.type].lv1;
-    if (stats.spellPowerBonus) bonus += stats.spellPowerBonus;
-  }
-  return 1.0 + bonus;
-}
-
-export function getWaveCivicIncome(state: GameState): { blood: number; gateHeal: number } {
-  let blood = 0;
-  let gateHeal = 0;
-  for (const b of state.villageBuildings) {
-    if (b.level <= 0) continue;
-    const stats = b.level === 2 ? VILLAGE_DEFS[b.type].lv2 : VILLAGE_DEFS[b.type].lv1;
-    blood += stats.incomePerWave;
-    if (stats.gateHealPerWave) gateHeal += stats.gateHealPerWave;
-  }
-  return { blood, gateHeal };
-}
-
-export function getSellRefund(tower: TowerEntity): number {
-  return Math.floor(tower.totalInvested * GAME_CONFIG.SELL_REFUND_RATE);
-}
-
-export function addBlood(state: GameState, amount: number, x?: number, z?: number, label?: string): void {
-  const rounded = Math.round(amount);
-  if (rounded <= 0) return;
-  state.blood += rounded;
-  state.stats.bloodEarned += rounded;
-  state.events.push({
-    type: 'blood_gain',
-    amount: rounded,
-    x,
-    z,
-    label,
-  });
-}
-
-export function buildTower(
-  state: GameState,
-  map: MapDefinition,
-  plotId: string,
-  type: TowerType
-): TowerEntity | null {
-  if (state.phase !== 'prep' && state.phase !== 'wave') return null;
-  if (state.towers.some((t) => t.plotId === plotId)) return null;
-  const plot = map.towerPlots.find((p) => p.id === plotId);
-  if (!plot) return null;
-
-  const cost = TOWER_DEFS[type].lv1.cost;
-  if (state.blood < cost) return null;
-
-  state.blood -= cost;
-  const tower: TowerEntity = {
-    id: state.nextEntityId++,
-    plotId,
+  const tower: TowerState = {
+    id: `tower_${state.nextEntityId++}`,
     type,
+    plotId,
     x: plot.x,
     z: plot.z,
-    tier: 1,
-    branch: 'base',
-    totalInvested: cost,
-    targeting: 'FIRST',
-    cooldown: 0.15,
-    aimAngle: 0,
-    recoilTimer: 0,
+    level: 1,
+    branch: null,
+    targeting: 'first',
+    invested: cost,
+    cooldown: 0,
+    auraSlowed: false,
+    beaconBoosted: false,
+    beaconProtected: false,
     pulseTimer: 0,
-    auraDebuffed: false,
-    beaconBuffed: false,
-    beaconImmune: false,
-    suppressedTimer: 0,
-    beamTargetId: null,
-    beamTargetX: 0,
-    beamTargetZ: 0,
-    beamHeat: 0,
-    beamActive: false,
-    damageDealt: 0,
+    shotsFired: 0,
     kills: 0,
+    disabledUntil: 0,
+    beamActive: false,
+    beamHeat: 0,
+    beamTargetIds: [],
+    aimX: plot.x,
+    aimZ: plot.z,
+    aimActive: false,
   };
   state.towers.push(tower);
-  state.events.push({ type: 'tower_built', x: tower.x, z: tower.z, kind: type });
+  state.stats.towersBuilt += 1;
+  state.events.push({ type: 'towerBuilt', towerId: tower.id, towerType: type, x: plot.x, z: plot.z });
+  return { ok: true };
+}
+
+export function upgradeTower(state: GameState, towerId: string): BuildResult {
+  if (state.phase === 'defeat' || state.phase === 'victory') return fail(state, 'The battle is over.');
+  const tower = getTower(state, towerId);
+  if (!tower) return fail(state, 'Tower not found.');
+  if (tower.level !== 1) return fail(state, tower.level === 2 ? 'Choose a Level 3 specialization.' : 'Already fully upgraded.');
+  const cost = towerUpgradeCost(state, tower);
+  if (cost === null) return fail(state, 'Already fully upgraded.');
+  if (!spendBlood(state, cost)) return fail(state, `Not enough Blood (need ${cost}).`);
+  tower.level = 2;
+  tower.invested += cost;
+  state.events.push({ type: 'towerUpgraded', towerId: tower.id, level: 2, branch: null, x: tower.x, z: tower.z });
+  return { ok: true };
+}
+
+export function specializeTower(state: GameState, towerId: string, branch: TowerBranch): BuildResult {
+  if (state.phase === 'defeat' || state.phase === 'victory') return fail(state, 'The battle is over.');
+  const tower = getTower(state, towerId);
+  if (!tower) return fail(state, 'Tower not found.');
+  if (tower.level !== 2) return fail(state, 'Upgrade to Level 2 before specializing.');
+  const cost = towerUpgradeCost(state, tower, branch);
+  if (cost === null) return fail(state, 'Already fully upgraded.');
+  if (!spendBlood(state, cost)) return fail(state, `Not enough Blood (need ${cost}).`);
+  tower.level = 3;
+  tower.branch = branch;
+  tower.invested += cost;
+  state.events.push({ type: 'towerUpgraded', towerId: tower.id, level: 3, branch, x: tower.x, z: tower.z });
+  return { ok: true };
+}
+
+export function sellTower(state: GameState, towerId: string): BuildResult & { refund?: number } {
+  if (state.phase === 'defeat' || state.phase === 'victory') return fail(state, 'The battle is over.');
+  const tower = getTower(state, towerId);
+  if (!tower) return fail(state, 'Tower not found.');
+  const refund = towerSellQuote(state, tower);
+  if (tower.beamActive) {
+    state.events.push({ type: 'beamEnd', towerId: tower.id });
+    tower.beamActive = false;
+  }
+  state.towers = state.towers.filter((t) => t.id !== towerId);
+  state.blood += refund;
+  state.events.push({ type: 'towerSold', x: tower.x, z: tower.z, refund });
+  return { ok: true, refund };
+}
+
+export function cycleTowerTargeting(state: GameState, towerId: string): TowerState | null {
+  const tower = getTower(state, towerId);
+  if (!tower) return null;
+  tower.targeting = nextTargetingMode(tower.targeting);
   return tower;
 }
 
-export function upgradeTower(
-  state: GameState,
-  towerId: number,
-  branchChoice?: 'A' | 'B'
-): boolean {
-  if (state.phase !== 'prep' && state.phase !== 'wave') return false;
-  const tower = state.towers.find((t) => t.id === towerId);
-  if (!tower) return false;
-  const def = TOWER_DEFS[tower.type];
+/* ------------------------------------------------------------------ */
+/* Village civic buildings                                             */
+/* ------------------------------------------------------------------ */
 
-  if (tower.tier === 1) {
-    const cost = def.lv2.cost;
-    if (state.blood < cost) return false;
-    state.blood -= cost;
-    tower.tier = 2;
-    tower.totalInvested += cost;
-    state.events.push({ type: 'tower_upgraded', x: tower.x, z: tower.z, kind: `${tower.type}_2` });
-    return true;
-  }
-
-  if (tower.tier === 2 && (branchChoice === 'A' || branchChoice === 'B')) {
-    const stats = branchChoice === 'A' ? def.branchA : def.branchB;
-    if (state.blood < stats.cost) return false;
-    state.blood -= stats.cost;
-    tower.tier = 3;
-    tower.branch = branchChoice;
-    tower.totalInvested += stats.cost;
-    state.events.push({
-      type: 'tower_upgraded',
-      x: tower.x,
-      z: tower.z,
-      kind: `${tower.type}_3${branchChoice.toLowerCase()}`,
-    });
-    return true;
-  }
-
-  return false;
+/** Next civic upgrade cost after Codex civic discount; null when maxed or unknown plot. */
+export function civicNextCost(state: GameState, plotId: string): number | null {
+  const b = state.buildings.find((x) => x.plotId === plotId);
+  if (!b) return null;
+  if (b.level >= 2) return null;
+  const def = BUILDINGS[b.type];
+  const base = b.level === 0 ? def.lv1Cost : def.lv2Cost;
+  return applyDiscount(base, state.meta.civicDiscount);
 }
 
-export function sellTower(state: GameState, towerId: number): number {
-  const idx = state.towers.findIndex((t) => t.id === towerId);
-  if (idx < 0) return 0;
-  const tower = state.towers[idx];
-  const refund = getSellRefund(tower);
-  state.blood += refund;
-  state.towers.splice(idx, 1);
-  state.events.push({
-    type: 'tower_sold',
-    x: tower.x,
-    z: tower.z,
-    amount: refund,
-    label: `+${refund}`,
-  });
-  return refund;
+export function buildOrUpgradeCivic(state: GameState, plotId: string): BuildResult {
+  if (state.phase === 'defeat' || state.phase === 'victory') return fail(state, 'The battle is over.');
+  const b = state.buildings.find((x) => x.plotId === plotId);
+  if (!b) return fail(state, 'Unknown village plot.');
+  if (b.level >= 2) return fail(state, 'Already fully upgraded.');
+  const cost = civicNextCost(state, plotId);
+  if (cost === null) return fail(state, 'Already fully upgraded.');
+  if (!spendBlood(state, cost)) return fail(state, `Not enough Blood (need ${cost}).`);
+  b.level = (b.level + 1) as 1 | 2;
+  b.invested += cost;
+  if (b.type === 'belfry') refreshSpellCooldownMaxes(state);
+  state.events.push({ type: 'civicBuilt', plotId, buildingType: b.type as BuildingType, level: b.level });
+  return { ok: true };
 }
 
-export function cycleTowerTargeting(state: GameState, towerId: number): TargetingMode | null {
-  const tower = state.towers.find((t) => t.id === towerId);
-  if (!tower) return null;
-  const idx = TARGETING_ORDER.indexOf(tower.targeting);
-  tower.targeting = TARGETING_ORDER[(idx + 1) % TARGETING_ORDER.length];
-  return tower.targeting;
-}
-
-export function upgradeVillageBuilding(state: GameState, plotId: string): boolean {
-  if (state.phase !== 'prep' && state.phase !== 'wave') return false;
-  const building = state.villageBuildings.find((b) => b.plotId === plotId);
-  if (!building || building.level >= 2) return false;
-  const def = VILLAGE_DEFS[building.type];
-  const nextStats = building.level === 0 ? def.lv1 : def.lv2;
-  if (state.blood < nextStats.cost) return false;
-
-  state.blood -= nextStats.cost;
-  building.level = (building.level + 1) as 1 | 2;
-  building.totalInvested += nextStats.cost;
-
-  // Refresh spell max cooldown immediately if belfry upgraded
-  if (building.type === 'belfry') {
-    const mult = getSpellCooldownMultiplier(state);
-    state.spells.blood_mist.maxCooldown = SPELL_DEFS.blood_mist.cooldown * mult;
-    state.spells.crimson_swoop.maxCooldown = SPELL_DEFS.crimson_swoop.cooldown * mult;
-    state.spells.blood_eclipse.maxCooldown = SPELL_DEFS.blood_eclipse.cooldown * mult;
-    state.spells.coven_verdict.maxCooldown = SPELL_DEFS.coven_verdict.cooldown * mult;
-  }
-
-  state.events.push({
-    type: building.level === 1 ? 'village_built' : 'village_upgraded',
-    x: building.x,
-    z: building.z,
-    kind: building.type,
-  });
-  return true;
+/** Sum of invested Blood across everything (used by end screens). */
+export function totalInvested(state: GameState): number {
+  return (
+    state.towers.reduce((s, t) => s + t.invested, 0) +
+    state.buildings.reduce((s, b) => s + b.invested, 0)
+  );
 }

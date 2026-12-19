@@ -2,21 +2,27 @@
   "name": "crimson-hearth",
   "private": true,
   "version": "1.0.0",
+  "description": "Crimson Hearth - a pure-code 2.5D isometric gothic tower defense game",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=18"
   },
   "scripts": {
-    "dev": "vite",
+    "dev": "vite --host 127.0.0.1 --port 5173",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "typecheck": "tsc --noEmit",
+    "qa": "tsx tools/qaMechanics.ts",
+    "playtest": "tsx tools/simPlaytest.ts all",
+    "maps:validate": "tsx tools/validateLayout.ts"
   },
   "dependencies": {
-    "three": "^0.175.0"
+    "three": "^0.170.0"
   },
   "devDependencies": {
-    "@types/three": "^0.175.0",
-    "typescript": "^5.8.2",
-    "vite": "^6.2.0"
+    "@types/three": "^0.170.0",
+    "tsx": "^4.23.16",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.11"
   }
 }

@@ -1,657 +1,1151 @@
 import type {
-  EnemyStats,
+  BuildingDef,
+  BuildingType,
+  EnemyDef,
   EnemyType,
+  EnemyVariant,
   SpellDef,
   SpellId,
-  TowerDef,
+  TargetingMode,
+  TowerBaseDef,
+  TowerBranch,
+  TowerLevelDef,
+  TowerState,
   TowerType,
-  VillageBuildingDef,
-  VillageBuildingType,
   WaveDef,
+  WarcampStage,
 } from '../types';
 
-export const GAME_CONFIG = {
-  FIXED_DT: 1 / 60,
-  MAX_FRAME_DT: 0.1,
-  STARTING_BLOOD: 240,
-  MAX_GATE_HP: 25,
-  SELL_REFUND_RATE: 0.75,
-  EARLY_WAVE_BONUS_MAX: 25,
-  EARLY_WAVE_BONUS_MIN: 8,
-  MAX_TOTAL_SLOW: 0.78,
-  FIRST_WAVE_PREP_IDLE: true,
-  INTER_WAVE_PREP_SECONDS: 22,
+/* ------------------------------------------------------------------ */
+/* Core economy constants                                              */
+/* ------------------------------------------------------------------ */
+
+export const CORE = {
+  startingBlood: 160,
+  gateMaxHp: 20,
+  sellRefundRate: 0.75,
+  prepDuration: 15,
+  idleEarlyBonus: 15,
+  maxPrepBonus: 10,
+  maxSlow: 0.75,
+  minDamageAfterArmor: 2,
+  obeliskPulseInterval: 0.5,
+  witchHunterAuraRadius: 4.8,
+  witchHunterAttackSlow: 0.35,
+  witchHunterHealPerSec: 8,
+  bleedDps: 8,
+  bleedDuration: 3,
+  hitFlashDuration: 0.08,
+  /** Maximum simultaneous enemies simulated (safety valve for extreme density). */
+  maxEnemies: 220,
+  /** Critical hit multiplier before skill bonuses. */
+  baseCritMult: 1.6,
 } as const;
 
-export const ENEMY_STATS: Record<EnemyType, EnemyStats> = {
+export const WAVE_COUNT = 10;
+
+/* ------------------------------------------------------------------ */
+/* Targeting                                                           */
+/* ------------------------------------------------------------------ */
+
+export const TARGETING_ORDER: TargetingMode[] = ['first', 'strongest', 'weakest', 'disruptor'];
+
+export const TARGETING_LABELS: Record<TargetingMode, string> = {
+  first: 'First',
+  strongest: 'Strongest',
+  weakest: 'Weakest',
+  disruptor: 'Disruptor',
+};
+
+export const TARGETING_DESCRIPTIONS: Record<TargetingMode, string> = {
+  first: 'Attacks the enemy furthest along the road.',
+  strongest: 'Attacks the enemy with the highest current HP.',
+  weakest: 'Attacks the enemy with the lowest current HP.',
+  disruptor: 'Prioritizes aura enemies (Witch Hunters, Chaplains, Inquisitors), then the furthest along the road.',
+};
+
+export function nextTargetingMode(mode: TargetingMode): TargetingMode {
+  const i = TARGETING_ORDER.indexOf(mode);
+  return TARGETING_ORDER[(i + 1) % TARGETING_ORDER.length];
+}
+
+/* ------------------------------------------------------------------ */
+/* Enemy roster                                                        */
+/* ------------------------------------------------------------------ */
+
+export const ENEMIES: Record<EnemyType, EnemyDef> = {
   militia: {
-    id: 'militia',
+    type: 'militia',
     name: 'Peasant Militia',
-    shortName: 'Militia',
-    maxHp: 62,
-    moveSpeed: 2.55,
+    role: 'Baseline swarm',
+    maxHp: 55,
+    speed: 2.3,
     armor: 0,
     gateDamage: 1,
-    bloodReward: 9,
-    description: 'Pitchfork mob. Low HP, marches in tight swarms.',
+    bloodReward: 8,
+    description: 'Angry villagers with pitchforks. They march in tight, hopeful clusters.',
+    accent: '#C9B48E',
   },
   torchbearer: {
-    id: 'torchbearer',
+    type: 'torchbearer',
     name: 'Torchbearer',
-    shortName: 'Torch',
-    maxHp: 52,
-    moveSpeed: 4.15,
+    role: 'Fast sprinter',
+    maxHp: 45,
+    speed: 3.85,
     armor: 0,
     gateDamage: 1,
-    bloodReward: 11,
-    description: 'Fast sprinter. Punishes un-slowed flanks and shortcuts.',
+    bloodReward: 10,
+    description: 'Burns through un-slowed corners with a flickering flame. Rewards slows and splash.',
+    accent: '#FF6A00',
   },
   knight: {
-    id: 'knight',
+    type: 'knight',
     name: 'Silver-Clad Knight',
-    shortName: 'Knight',
-    maxHp: 290,
-    moveSpeed: 1.72,
-    armor: 11,
+    role: 'Heavy armor',
+    maxHp: 240,
+    speed: 1.55,
+    armor: 10,
     gateDamage: 3,
-    bloodReward: 26,
-    description: 'Silver Armor reduces non-piercing hits by 11 (min 2 dmg).',
-  },
-  arbalest: {
-    id: 'arbalest',
-    name: 'Silver Arbalest',
-    shortName: 'Arbalest',
-    maxHp: 135,
-    moveSpeed: 2.35,
-    armor: 3,
-    gateDamage: 2,
-    bloodReward: 22,
-    suppressRange: 5.5,
-    suppressCooldown: 4.8,
-    suppressDuration: 1.5,
-    description: 'Fires silver bolts that briefly suppress a nearby tower (1.5s). Silenced in Blood Mist.',
+    bloodReward: 24,
+    description: 'Silver armor subtracts 10 from every non-piercing hit (minimum 2). DoTs and armor-piercing towers carve through.',
+    accent: '#D6E2F0',
   },
   witch_hunter: {
-    id: 'witch_hunter',
+    type: 'witch_hunter',
     name: 'Witch Hunter',
-    shortName: 'Hunter',
-    maxHp: 210,
-    moveSpeed: 2.08,
-    armor: 5,
+    role: 'Aura disruptor',
+    maxHp: 175,
+    speed: 1.95,
+    armor: 4,
     gateDamage: 2,
-    bloodReward: 30,
-    auraRadius: 5.2,
-    auraSlowFactor: 0.35,
-    auraHealPerSec: 9,
-    description: 'Holy Aura slows nearby towers by 35% and heals allies for 9 HP/s. Silenced in Blood Mist.',
+    bloodReward: 28,
+    auraRadius: CORE.witchHunterAuraRadius,
+    auraHealPerSec: CORE.witchHunterHealPerSec,
+    description:
+      'Holy Aura slows nearby towers by 35% and heals humans for 8 HP/s. Silence it with Blood Mist or shield towers with Coven Beacon. Prioritized by Disruptor targeting.',
+    accent: '#FFF0A8',
+  },
+  crossbowman: {
+    type: 'crossbowman',
+    name: 'Hunter Crossbowman',
+    role: 'Tower saboteur',
+    maxHp: 85,
+    speed: 2.1,
+    armor: 2,
+    gateDamage: 1,
+    bloodReward: 14,
+    disableInterval: 5.5,
+    disableDuration: 1.8,
+    disableRange: 5.6,
+    description:
+      'Every few seconds looses a heavy bolt at the nearest tower within 5.6u, disabling it for 1.8s. Slay them early or silence them with Blood Mist.',
+    accent: '#E0A45C',
+  },
+  zealot: {
+    type: 'zealot',
+    name: 'Flagellant Zealot',
+    role: 'Death-burst support',
+    maxHp: 95,
+    speed: 3.05,
+    armor: 0,
+    gateDamage: 1,
+    bloodReward: 16,
+    deathHealPct: 0.08,
+    deathHaste: 0.3,
+    deathHasteDuration: 2.0,
+    deathRadius: 2.8,
+    description:
+      'A whip-scarred fanatic who sprints in packs. When slain he erupts in zeal, healing nearby humans for 8% max HP and hastening them by 30% for 2s.',
+    accent: '#FF5A7A',
+  },
+  cleric: {
+    type: 'cleric',
+    name: 'War Chaplain',
+    role: 'Ward aura',
+    maxHp: 150,
+    speed: 1.85,
+    armor: 3,
+    gateDamage: 2,
+    bloodReward: 26,
+    auraRadius: 3.6,
+    wardRadius: 3.6,
+    wardArmor: 6,
+    wardSlowResist: 0.5,
+    description:
+      'Chants a Sanctuary Ward: humans within 3.6u gain +6 armor and resist half of all slows. Blood Mist silences the ward — Disruptor towers target him first.',
+    accent: '#FFE9A8',
+  },
+  paladin: {
+    type: 'paladin',
+    name: 'Templar Paladin',
+    role: 'Shielded elite',
+    maxHp: 420,
+    speed: 1.4,
+    armor: 14,
+    gateDamage: 4,
+    bloodReward: 46,
+    shieldPct: 0.35,
+    shieldRecharge: 5.0,
+    description:
+      'A living bulwark plated in blessed silver. A holy shield absorbs 35% of his health and recharges after 5s without taking damage.',
+    accent: '#FFE07A',
+  },
+  battering_ram: {
+    type: 'battering_ram',
+    name: 'Siege Battering Ram',
+    role: 'Armored juggernaut',
+    maxHp: 900,
+    speed: 0.85,
+    armor: 16,
+    gateDamage: 10,
+    bloodReward: 70,
+    rootImmune: true,
+    size: 1.3,
+    description:
+      'An iron-capped ram that shakes the cobbles. Immune to stuns, roots and pulls, plated with 16 armor, and deals 10 damage to the gate if it arrives.',
+    accent: '#A8683C',
   },
   inquisitor: {
-    id: 'inquisitor',
+    type: 'inquisitor',
     name: 'Grand Inquisitor',
-    shortName: 'Boss',
-    maxHp: 1650,
-    moveSpeed: 1.32,
-    armor: 12,
-    gateDamage: 8,
-    bloodReward: 160,
-    auraRadius: 6.2,
-    auraHealPerSec: 16,
-    isBoss: true,
-    description: 'Crusade Champion. Heavy armor, radiates rallying pulses that heal & shield allies.',
+    role: 'Boss · crusade commander',
+    maxHp: 2200,
+    speed: 1.15,
+    armor: 8,
+    gateDamage: 12,
+    bloodReward: 250,
+    boss: true,
+    auraRadius: 6.0,
+    auraHealPerSec: 14,
+    auraSlow: 0.45,
+    smiteInterval: 6.5,
+    smiteDisable: 2.4,
+    rootImmune: true,
+    size: 1.45,
+    description:
+      'The crusade\'s shepherd. His Grand Aura slows towers by 45% and heals humans for 14 HP/s; every 6.5s he smites a tower offline for 2.4s. Blood Mist silences everything he does.',
+    accent: '#FFF6C8',
   },
 };
 
-export const TOWER_DEFS: Record<TowerType, TowerDef> = {
+export const ENEMY_ORDER: EnemyType[] = [
+  'militia',
+  'torchbearer',
+  'knight',
+  'witch_hunter',
+  'crossbowman',
+  'zealot',
+  'cleric',
+  'paladin',
+  'battering_ram',
+  'inquisitor',
+];
+
+/** Enemies whose aura/ward is silenced inside Blood Mist. */
+export const AURA_ENEMIES: EnemyType[] = ['witch_hunter', 'cleric', 'inquisitor'];
+
+export interface EnemyVariantDef {
+  id: EnemyVariant;
+  name: string;
+  hpMul: number;
+  speedMul: number;
+  armorBonus: number;
+  bloodMul: number;
+  scale: number;
+  accent: string;
+}
+
+export const ENEMY_VARIANTS: Record<EnemyVariant, EnemyVariantDef> = {
+  normal: { id: 'normal', name: '', hpMul: 1, speedMul: 1, armorBonus: 0, bloodMul: 1, scale: 1, accent: '#FFFFFF' },
+  veteran: { id: 'veteran', name: 'Veteran', hpMul: 1.35, speedMul: 1.0, armorBonus: 1, bloodMul: 1.15, scale: 1.07, accent: '#FFD166' },
+  elite: { id: 'elite', name: 'Elite', hpMul: 1.8, speedMul: 1.08, armorBonus: 3, bloodMul: 1.3, scale: 1.15, accent: '#C45BFF' },
+};
+
+/* ------------------------------------------------------------------ */
+/* Tower roster                                                        */
+/* ------------------------------------------------------------------ */
+
+export const TOWERS: Record<TowerType, TowerBaseDef> = {
   spire: {
-    id: 'spire',
+    type: 'spire',
     name: 'Sanguine Spire',
-    role: 'Single-Target DPS',
-    lv1: {
-      id: 'spire_1',
-      name: 'Sanguine Spire I',
-      cost: 60,
-      damage: 24,
-      fireRate: 1.15,
-      range: 6.2,
-      projectileSpeed: 20,
-      description: 'Fires sharp crimson bolts at single targets.',
-    },
-    lv2: {
-      id: 'spire_2',
-      name: 'Sanguine Spire II',
-      cost: 55,
-      damage: 38,
-      fireRate: 1.32,
-      range: 6.8,
-      projectileSpeed: 22,
-      description: 'Stronger bolts, faster cycle, longer reach.',
-    },
-    branchA: {
-      id: 'spire_3a',
-      name: 'Crimson Impale',
-      cost: 115,
-      damage: 135,
-      fireRate: 0.58,
-      range: 8.6,
-      projectileSpeed: 38,
-      armorPiercing: true,
-      bonusVsSpecial: 0.3,
-      perkTag: 'PIERCE',
-      description: 'Armor-piercing ruby rail-lance. +30% vs Knights, Hunters & Bosses.',
-    },
-    branchB: {
-      id: 'spire_3b',
-      name: 'Bat Roost',
-      cost: 110,
-      damage: 18,
-      fireRate: 1.45,
-      range: 6.8,
-      projectileSpeed: 16,
-      multiTargetCount: 3,
-      bleedDps: 10,
-      bleedDuration: 3.2,
-      perkTag: '3x BLEED',
-      description: 'Launches 3 homing bats per volley. Inflicts Bleed (10 dmg/s, ignores armor).',
+    role: 'Single-target ranged DPS',
+    targetKind: 'single',
+    description: 'A fluted obsidian obelisk hurling blood crystals at a single target.',
+    accent: '#FF1E42',
+    levels: {
+      lv1: {
+        name: 'Sanguine Spire',
+        blurb: 'Reliable single-target blood bolts.',
+        cost: 60,
+        damage: 22,
+        fireRate: 1.1,
+        range: 5.8,
+        projectileSpeed: 18,
+      },
+      lv2: {
+        name: 'Sanguine Spire II',
+        blurb: 'Faster, harder bolts and two orbiting ring shards.',
+        cost: 55,
+        damage: 34,
+        fireRate: 1.25,
+        range: 6.3,
+        projectileSpeed: 18,
+      },
+      branchA: {
+        id: 'A',
+        name: 'Crimson Impale',
+        perkBadge: 'ARMOR PIERCE',
+        description: 'Twin obsidian blades launch an armor-piercing ruby lance dealing +25% damage to armored foes and aura-bearers.',
+        level: {
+          name: 'Crimson Impale',
+          blurb: 'Armor-piercing lance, +25% vs. armored foes & Witch Hunters.',
+          cost: 110,
+          damage: 115,
+          fireRate: 0.55,
+          range: 7.8,
+          projectileSpeed: 46,
+          armorPiercing: true,
+          bonusVsArmored: 0.25,
+        },
+      },
+      branchB: {
+        id: 'B',
+        name: 'Bat Roost',
+        perkBadge: '3x BLEED',
+        description: 'Looses 3 homing bats per volley (16 dmg each) at up to 3 targets, applying Bleed for 8 dmg/s over 3s.',
+        level: {
+          name: 'Bat Roost',
+          blurb: '3 homing bats per volley; inflicts Bleed (8/s for 3s).',
+          cost: 105,
+          damage: 16,
+          fireRate: 1.35,
+          range: 6.2,
+          projectileSpeed: 13.5,
+          batCount: 3,
+          bleedDps: 8,
+          bleedDuration: 3,
+        },
+      },
     },
   },
   cauldron: {
-    id: 'cauldron',
+    type: 'cauldron',
     name: 'Blood Boil Cauldron',
-    role: 'Lobbed AoE Splash',
-    lv1: {
-      id: 'cauldron_1',
-      name: 'Boil Cauldron I',
-      cost: 75,
-      damage: 28,
-      fireRate: 0.58,
-      range: 5.5,
-      splashRadius: 2.0,
-      flightTime: 0.54,
-      description: 'Lobs boiling crimson globs that splash clustered humans.',
-    },
-    lv2: {
-      id: 'cauldron_2',
-      name: 'Boil Cauldron II',
-      cost: 65,
-      damage: 44,
-      fireRate: 0.65,
-      range: 6.0,
-      splashRadius: 2.3,
-      flightTime: 0.52,
-      description: 'Hotter broth, wider splash, faster lobbing.',
-    },
-    branchA: {
-      id: 'cauldron_3a',
-      name: 'Boiling Miasma',
-      cost: 115,
-      damage: 50,
-      fireRate: 0.62,
-      range: 6.2,
-      splashRadius: 2.4,
-      flightTime: 0.5,
-      miasmaDps: 26,
-      miasmaDuration: 4.4,
-      miasmaRadius: 2.4,
-      perkTag: 'DOT POOL',
-      description: 'Leaves a boiling pool (26 dmg/s, ignores armor) for 4.4s.',
-    },
-    branchB: {
-      id: 'cauldron_3b',
-      name: 'Clotting Tar',
-      cost: 110,
-      damage: 38,
-      fireRate: 0.68,
-      range: 6.4,
-      splashRadius: 2.7,
-      flightTime: 0.48,
-      slowAmount: 0.48,
-      slowDuration: 3.2,
-      snareDuration: 0.5,
-      snareRadius: 1.4,
-      perkTag: 'SLOW+SNARE',
-      description: 'Applies 48% slow (3.2s) and roots impact center for 0.5s.',
-    },
-  },
-  prism: {
-    id: 'prism',
-    name: 'Vein Prism',
-    role: 'Beam / Arcing Lightning',
-    lv1: {
-      id: 'prism_1',
-      name: 'Vein Prism I',
-      cost: 85,
-      damage: 14, // per 0.25s tick = 56 DPS at max ramp
-      fireRate: 4.0,
-      range: 6.0,
-      isBeam: true,
-      beamRampMax: 1.9,
-      armorPiercing: true,
-      perkTag: 'BEAM RAMP',
-      description: 'Sustained ruby laser beam that ignores armor & ramps up to 1.9x damage.',
-    },
-    lv2: {
-      id: 'prism_2',
-      name: 'Vein Prism II',
-      cost: 75,
-      damage: 21,
-      fireRate: 4.0,
-      range: 6.6,
-      isBeam: true,
-      beamRampMax: 2.3,
-      armorPiercing: true,
-      perkTag: 'BEAM RAMP',
-      description: 'Hotter lens, longer range, ramps up to 2.3x piercing damage.',
-    },
-    branchA: {
-      id: 'prism_3a',
-      name: 'Helios Sanguis',
-      cost: 135,
-      damage: 32,
-      fireRate: 4.0,
-      range: 7.4,
-      isBeam: true,
-      beamRampMax: 3.2,
-      armorPiercing: true,
-      bonusVsSpecial: 0.25,
-      perkTag: 'MELT BEAM',
-      description: 'White-hot obliteration ray ramping to 3.2x dmg. Melts Knights & Bosses.',
-    },
-    branchB: {
-      id: 'prism_3b',
-      name: 'Bloodcoil Arc',
-      cost: 125,
-      damage: 42,
-      fireRate: 1.25,
-      range: 6.8,
-      chainCount: 4,
-      slowAmount: 0.18,
-      slowDuration: 1.0,
-      perkTag: '4x CHAIN',
-      description: 'Forked crimson-violet lightning jumps across 4 nearby foes & jolts them.',
-    },
-  },
-  crypt: {
-    id: 'crypt',
-    name: 'Bone Crypt',
-    role: 'Armor Shred & Skulls',
-    lv1: {
-      id: 'crypt_1',
-      name: 'Bone Crypt I',
-      cost: 70,
-      damage: 32,
-      fireRate: 0.65,
-      range: 5.6,
-      splashRadius: 1.6,
-      armorShred: 4,
-      armorShredDuration: 4.0,
-      perkTag: 'SHRED',
-      description: 'Erupts obsidian bone spikes from the road, shredding 4 Armor for 4s.',
-    },
-    lv2: {
-      id: 'crypt_2',
-      name: 'Bone Crypt II',
-      cost: 65,
-      damage: 50,
-      fireRate: 0.72,
-      range: 6.1,
-      splashRadius: 1.9,
-      armorShred: 6,
-      armorShredDuration: 4.5,
-      perkTag: 'SHRED',
-      description: 'Taller spike clusters strip 6 Armor across wider corridors.',
-    },
-    branchA: {
-      id: 'crypt_3a',
-      name: 'Bone Impaler',
-      cost: 115,
-      damage: 78,
-      fireRate: 0.8,
-      range: 6.6,
-      splashRadius: 2.35,
-      armorShred: 10,
-      armorShredDuration: 5.5,
-      snareDuration: 0.4,
-      snareRadius: 2.0,
-      armorPiercing: true,
-      perkTag: 'PIERCE+SHRED',
-      description: 'Massive piercing spike impalement shatters 10 Armor & briefly pins foes.',
-    },
-    branchB: {
-      id: 'crypt_3b',
-      name: 'Reaper Ossuary',
-      cost: 120,
-      damage: 34,
-      fireRate: 1.25,
-      range: 7.2,
-      multiTargetCount: 2,
-      projectileSpeed: 17,
-      armorPiercing: true,
-      executeThreshold: 0.16,
-      perkTag: 'EXECUTE SKULLS',
-      description: 'Releases 2 homing spectral skulls that ignore armor & reap foes under 16% HP.',
+    role: 'Lobbed AoE splash',
+    targetKind: 'lob',
+    description: 'A tripod iron cauldron lobbing boiling blood in a parabolic arc.',
+    accent: '#FF7A2A',
+    levels: {
+      lv1: {
+        name: 'Blood Boil Cauldron',
+        blurb: 'Lobbed splash damage in a 1.8u radius.',
+        cost: 75,
+        damage: 26,
+        fireRate: 0.55,
+        range: 5.0,
+        splashRadius: 1.8,
+        flightTime: 0.55,
+      },
+      lv2: {
+        name: 'Blood Boil Cauldron II',
+        blurb: 'Bigger splash, rune rivets glow around the rim.',
+        cost: 65,
+        damage: 40,
+        fireRate: 0.62,
+        range: 5.4,
+        splashRadius: 2.1,
+        flightTime: 0.55,
+      },
+      branchA: {
+        id: 'A',
+        name: 'Boiling Miasma',
+        perkBadge: 'MIASMA POOL',
+        description: 'Leaves a 2.2u Boiling Miasma pool for 4s, scorching all enemies inside for 22 dmg/s that ignores armor.',
+        level: {
+          name: 'Boiling Miasma',
+          blurb: 'Impact 45; leaves a 22 dmg/s armor-ignoring pool for 4s.',
+          cost: 115,
+          damage: 45,
+          fireRate: 0.58,
+          range: 5.6,
+          splashRadius: 2.2,
+          flightTime: 0.55,
+          poolRadius: 2.2,
+          poolDuration: 4.0,
+          poolDps: 22,
+        },
+      },
+      branchB: {
+        id: 'B',
+        name: 'Clotting Tar',
+        perkBadge: '45% SLOW + SNARE',
+        description: 'Thick violet tar slows everything hit by 45% for 3s and roots enemies near the impact center for 0.45s.',
+        level: {
+          name: 'Clotting Tar',
+          blurb: 'Impact 36; 45% slow for 3s + 0.45s snare at the center.',
+          cost: 110,
+          damage: 36,
+          fireRate: 0.65,
+          range: 5.8,
+          splashRadius: 2.5,
+          flightTime: 0.55,
+          slowAmount: 0.45,
+          slowDuration: 3.0,
+          snareDuration: 0.45,
+          snareRadius: 1.2,
+        },
+      },
     },
   },
   obelisk: {
-    id: 'obelisk',
+    type: 'obelisk',
     name: 'Mesmerizing Obelisk',
-    role: 'Aura & Support',
-    lv1: {
-      id: 'obelisk_1',
-      name: 'Mesmer Obelisk I',
-      cost: 65,
-      damage: 0,
-      fireRate: 2.0,
-      range: 4.8,
-      damageAmp: 0.15,
-      slowAmount: 0.16,
-      description: 'Curses foes: +15% damage taken and 16% slow.',
+    role: 'Support aura / economy',
+    targetKind: 'support',
+    description: 'Floating monolith blocks pulse a sinister curse over the road.',
+    accent: '#FFD166',
+    levels: {
+      lv1: {
+        name: 'Mesmerizing Obelisk',
+        blurb: 'Curses enemies in range: +15% damage taken and 15% slower.',
+        cost: 65,
+        damage: 0,
+        fireRate: 0,
+        range: 4.2,
+        damageAmp: 0.15,
+        slowPct: 0.15,
+      },
+      lv2: {
+        name: 'Mesmerizing Obelisk II',
+        blurb: 'Wider aura, crimson veins between the blocks: +22% amp, 20% slow.',
+        cost: 60,
+        damage: 0,
+        fireRate: 0,
+        range: 4.8,
+        damageAmp: 0.22,
+        slowPct: 0.2,
+      },
+      branchA: {
+        id: 'A',
+        name: 'Blood Tithe Monolith',
+        perkBadge: '+40% KILL BLOOD',
+        description: '+30% amp and 20% slow. Cursed enemies slain inside the aura burst for +40% bonus Blood.',
+        level: {
+          name: 'Blood Tithe Monolith',
+          blurb: 'Aura +30% amp, 20% slow; kills in aura grant +40% Blood.',
+          cost: 105,
+          damage: 0,
+          fireRate: 0,
+          range: 5.4,
+          damageAmp: 0.3,
+          slowPct: 0.2,
+          titheBonus: 0.4,
+        },
+      },
+      branchB: {
+        id: 'B',
+        name: 'Coven Beacon',
+        perkBadge: '+25% SPEED / AURA IMMUNITY',
+        description: 'Towers in range gain +25% attack speed and are immune to Holy Aura slows. Retains the 20% enemy slow.',
+        level: {
+          name: 'Coven Beacon',
+          blurb: 'Allied towers in range: +25% attack speed, immune to Holy Aura. Enemies: 20% slow.',
+          cost: 105,
+          damage: 0,
+          fireRate: 0,
+          range: 5.6,
+          damageAmp: 0.1,
+          slowPct: 0.2,
+          beaconAttackSpeed: 0.25,
+        },
+      },
     },
-    lv2: {
-      id: 'obelisk_2',
-      name: 'Mesmer Obelisk II',
-      cost: 60,
-      damage: 0,
-      fireRate: 2.0,
-      range: 5.5,
-      damageAmp: 0.24,
-      slowAmount: 0.22,
-      description: 'Wider curse: +24% damage taken and 22% slow.',
+  },
+  beam: {
+    type: 'beam',
+    name: 'Crimson Ray',
+    role: 'Continuous ramping laser beam',
+    targetKind: 'beam',
+    description: 'A hollow obelisk focuses a continuous ruby beam that burns hotter the longer it stays locked on a target.',
+    accent: '#FF4D6A',
+    levels: {
+      lv1: {
+        name: 'Crimson Ray',
+        blurb: 'Continuous beam: 14 dmg/s, ramps +12%/s up to +80% while locked on.',
+        cost: 85,
+        damage: 14,
+        fireRate: 1,
+        range: 5.4,
+        rampPerSec: 0.12,
+        rampMax: 0.8,
+        beamWidth: 0.26,
+        pierceCount: 1,
+      },
+      lv2: {
+        name: 'Crimson Ray II',
+        blurb: '22 dmg/s beam with a sharper prism lens: ramps up to +105%.',
+        cost: 70,
+        damage: 22,
+        fireRate: 1,
+        range: 5.9,
+        rampPerSec: 0.14,
+        rampMax: 1.05,
+        beamWidth: 0.3,
+        pierceCount: 1,
+      },
+      branchA: {
+        id: 'A',
+        name: 'Eclipse Ray',
+        perkBadge: 'PIERCING SOLAR BEAM',
+        description:
+          'A searing 0.7u-wide armor-piercing beam pierces every enemy in a line, ramps to +150%, melts armor (1.5/s) and scorches foes for 12 dmg/s.',
+        level: {
+          name: 'Eclipse Ray',
+          blurb: '46 dmg/s piercing line beam; melts armor, ignites (12/s).',
+          cost: 130,
+          damage: 46,
+          fireRate: 1,
+          range: 7.0,
+          rampPerSec: 0.16,
+          rampMax: 1.5,
+          beamWidth: 0.7,
+          pierceCount: 99,
+          armorPiercing: true,
+          armorShredPerSec: 1.5,
+          burnDps: 12,
+          burnDuration: 1.5,
+        },
+      },
+      branchB: {
+        id: 'B',
+        name: 'Prism of Ruin',
+        perkBadge: '3 SPLIT BEAMS',
+        description:
+          'Splits the ray into 3 simultaneous beams (20 dmg/s each) at up to 3 targets. Each strand can critically strike for 2× damage.',
+        level: {
+          name: 'Prism of Ruin',
+          blurb: '3 beams of 20 dmg/s each; each strand has a 20% crit chance (2×).',
+          cost: 125,
+          damage: 20,
+          fireRate: 1,
+          range: 6.4,
+          rampPerSec: 0.1,
+          rampMax: 0.8,
+          beamWidth: 0.22,
+          multiTargets: 3,
+          critChance: 0.2,
+          critMult: 2.0,
+        },
+      },
     },
-    branchA: {
-      id: 'obelisk_3a',
-      name: 'Blood Tithe Monolith',
-      cost: 110,
-      damage: 0,
-      fireRate: 2.0,
-      range: 6.2,
-      damageAmp: 0.34,
-      slowAmount: 0.24,
-      bloodBonusMult: 0.45,
-      perkTag: '+45% BLOOD',
-      description: '+34% damage amp, 24% slow, and cursed kills drop +45% Blood.',
+  },
+  tesla: {
+    type: 'tesla',
+    name: 'Stormfang Coil',
+    role: 'Chain lightning',
+    targetKind: 'chain',
+    description: 'A caged blood-storm crackles between iron prongs, arcing crimson lightning from foe to foe.',
+    accent: '#7AB8FF',
+    levels: {
+      lv1: {
+        name: 'Stormfang Coil',
+        blurb: '20 dmg bolt arcs to 2 extra enemies within 2.6u (80% falloff per jump).',
+        cost: 95,
+        damage: 20,
+        fireRate: 0.8,
+        range: 5.2,
+        chainCount: 2,
+        chainRadius: 2.6,
+        chainFalloff: 0.8,
+      },
+      lv2: {
+        name: 'Stormfang Coil II',
+        blurb: '30 dmg bolt arcs to 3 extra enemies; wider 2.9u jump radius.',
+        cost: 75,
+        damage: 30,
+        fireRate: 0.9,
+        range: 5.6,
+        chainCount: 3,
+        chainRadius: 2.9,
+        chainFalloff: 0.82,
+      },
+      branchA: {
+        id: 'A',
+        name: 'Tempest Coil',
+        perkBadge: '5-CHAIN + STUN',
+        description: '44 dmg bolt leaps to 5 extra enemies with a 35% chance to stun each for 0.55s.',
+        level: {
+          name: 'Tempest Coil',
+          blurb: '44 dmg, 5 chains, 86% falloff, 35% stun (0.55s).',
+          cost: 135,
+          damage: 44,
+          fireRate: 1.0,
+          range: 6.2,
+          chainCount: 5,
+          chainRadius: 3.2,
+          chainFalloff: 0.86,
+          stunChance: 0.35,
+          stunDuration: 0.55,
+        },
+      },
+      branchB: {
+        id: 'B',
+        name: 'Gore Arc',
+        perkBadge: 'CRIT + BLEED ARCS',
+        description: '38 dmg bolt arcs to 4 extra enemies (90% falloff). Each arc has a 30% crit chance (2.2×) and inflicts Bleed (6/s for 2.5s).',
+        level: {
+          name: 'Gore Arc',
+          blurb: '38 dmg, 4 chains, 30% crit (2.2×), causes Bleed (6/s for 2.5s).',
+          cost: 130,
+          damage: 38,
+          fireRate: 1.15,
+          range: 6.0,
+          chainCount: 4,
+          chainRadius: 3.0,
+          chainFalloff: 0.9,
+          critChance: 0.3,
+          critMult: 2.2,
+          bleedDps: 6,
+          bleedDuration: 2.5,
+        },
+      },
     },
-    branchB: {
-      id: 'obelisk_3b',
-      name: 'Coven Beacon',
-      cost: 110,
-      damage: 0,
-      fireRate: 2.0,
-      range: 6.4,
-      damageAmp: 0.18,
-      slowAmount: 0.22,
-      hasteAura: 0.28,
-      grantsAuraImmunity: true,
-      perkTag: 'HASTE+IMMUNE',
-      description: '+28% attack speed to nearby towers & blocks Witch Hunter/Arbalest debuffs.',
+  },
+  ballista: {
+    type: 'ballista',
+    name: 'Bone Ballista',
+    role: 'Ultra-long-range sniper',
+    targetKind: 'sniper',
+    description: 'A colossal bone-and-iron ballista that skewers foes far down the road with armor-piercing bolts.',
+    accent: '#E8D9B8',
+    levels: {
+      lv1: {
+        name: 'Bone Ballista',
+        blurb: '60 armor-piercing damage at 9.0u range; slow 0.42/s reload.',
+        cost: 100,
+        damage: 60,
+        fireRate: 0.42,
+        range: 9.0,
+        projectileSpeed: 30,
+        armorPiercing: true,
+        pierceCount: 1,
+      },
+      lv2: {
+        name: 'Bone Ballista II',
+        blurb: '95 armor-piercing damage at 9.8u; bolts pierce up to 2 enemies.',
+        cost: 80,
+        damage: 95,
+        fireRate: 0.46,
+        range: 9.8,
+        projectileSpeed: 32,
+        armorPiercing: true,
+        pierceCount: 2,
+      },
+      branchA: {
+        id: 'A',
+        name: 'Harpoon Ballista',
+        perkBadge: 'HARPOON ROOT + PULL',
+        description: '150 armor-piercing damage at 11u. Harpoons pierce 3 enemies, root them for 1.4s and drag them 0.9u back down the road.',
+        level: {
+          name: 'Harpoon Ballista',
+          blurb: '150 AP dmg, 11u range, pierces 3; roots 1.4s & drags back 0.9u.',
+          cost: 140,
+          damage: 150,
+          fireRate: 0.52,
+          range: 11.0,
+          projectileSpeed: 36,
+          armorPiercing: true,
+          pierceCount: 3,
+          rootDuration: 1.4,
+          pullBack: 0.9,
+        },
+      },
+      branchB: {
+        id: 'B',
+        name: 'Repeater Ballista',
+        perkBadge: '4-BOLT BURST',
+        description: 'Fires a burst of 4 bolts (42 dmg each, +20% vs armored) every 2s. Each bolt has a 25% chance to crit for 2×.',
+        level: {
+          name: 'Repeater Ballista',
+          blurb: '4-bolt burst of 42 dmg (+20% vs armored), 25% crit (2×).',
+          cost: 135,
+          damage: 42,
+          fireRate: 0.5,
+          range: 9.6,
+          projectileSpeed: 34,
+          armorPiercing: false,
+          bonusVsArmored: 0.2,
+          pierceCount: 1,
+          burstCount: 4,
+          burstInterval: 0.12,
+          critChance: 0.25,
+          critMult: 2.0,
+        },
+      },
+    },
+  },
+  furnace: {
+    type: 'furnace',
+    name: 'Bloodflame Furnace',
+    role: 'Short-range cone incinerator',
+    targetKind: 'cone',
+    description: 'An iron maw of ever-burning bloodflame that sprays a cone of fire over nearby road.',
+    accent: '#FF8A2A',
+    levels: {
+      lv1: {
+        name: 'Bloodflame Furnace',
+        blurb: 'Sprays a 3.0u cone: 10 dmg × 4 ticks/s and ignites for 5/s over 2s.',
+        cost: 70,
+        damage: 10,
+        fireRate: 4,
+        range: 3.0,
+        coneAngle: 60,
+        burnDps: 5,
+        burnDuration: 2.0,
+      },
+      lv2: {
+        name: 'Bloodflame Furnace II',
+        blurb: '15 dmg × 4 ticks/s in a 3.4u cone; burn 8/s over 2.5s.',
+        cost: 60,
+        damage: 15,
+        fireRate: 4,
+        range: 3.4,
+        coneAngle: 64,
+        burnDps: 8,
+        burnDuration: 2.5,
+      },
+      branchA: {
+        id: 'A',
+        name: 'Infernal Furnace',
+        perkBadge: 'ARMOR MELT + SCORCH',
+        description: '24 dmg × 4.5 ticks/s in a 3.9u cone. Melts 6 armor for 3s and burns for 16/s over 3s.',
+        level: {
+          name: 'Infernal Furnace',
+          blurb: '24 dmg × 4.5/s cone; -6 armor for 3s; burn 16/s over 3s.',
+          cost: 120,
+          damage: 24,
+          fireRate: 4.5,
+          range: 3.9,
+          coneAngle: 72,
+          burnDps: 16,
+          burnDuration: 3.0,
+          armorShred: 6,
+        },
+      },
+      branchB: {
+        id: 'B',
+        name: 'Gloom Censer',
+        perkBadge: 'SLOWING ASH CLOUD',
+        description: '18 dmg × 4 ticks/s in a 3.8u cone. Choking ash slows everything hit by 30% for 1.6s and burns for 10/s over 3s.',
+        level: {
+          name: 'Gloom Censer',
+          blurb: '18 dmg × 4/s cone; 30% slow for 1.6s; burn 10/s over 3s.',
+          cost: 115,
+          damage: 18,
+          fireRate: 4,
+          range: 3.8,
+          coneAngle: 78,
+          burnDps: 10,
+          burnDuration: 3.0,
+          slowAmount: 0.3,
+          slowDuration: 1.6,
+        },
+      },
     },
   },
 };
 
-export const VILLAGE_DEFS: Record<VillageBuildingType, VillageBuildingDef> = {
+export const TOWER_ORDER: TowerType[] = ['spire', 'cauldron', 'obelisk', 'beam', 'tesla', 'ballista', 'furnace'];
+
+/** Resolve the active stat block for a built tower. */
+export function getTowerLevelDef(type: TowerType, level: 1 | 2 | 3, branch: TowerBranch | null): TowerLevelDef {
+  const def = TOWERS[type].levels;
+  if (level <= 1) return def.lv1;
+  if (level === 2) return def.lv2;
+  // Support towers use A as the default when branch is unset.
+  return branch === 'B' ? def.branchB.level : def.branchA.level;
+}
+
+export function getTowerLevelDefFromState(tower: Pick<TowerState, 'type' | 'level' | 'branch'>): TowerLevelDef {
+  return getTowerLevelDef(tower.type, tower.level, tower.branch);
+}
+
+/** Total Blood sunk into a tower at a given progression step. */
+export function towerInvestedAt(type: TowerType, level: 1 | 2 | 3, branch: TowerBranch | null): number {
+  const def = TOWERS[type].levels;
+  if (level <= 1) return def.lv1.cost;
+  if (level === 2) return def.lv1.cost + def.lv2.cost;
+  return def.lv1.cost + def.lv2.cost + (branch === 'B' ? def.branchB.level.cost : def.branchA.level.cost);
+}
+
+export function towerSellValue(tower: Pick<TowerState, 'invested'>, refundRate: number = CORE.sellRefundRate): number {
+  return Math.floor(tower.invested * refundRate);
+}
+
+/* ------------------------------------------------------------------ */
+/* Cozy village civic buildings                                        */
+/* ------------------------------------------------------------------ */
+
+export const BUILDINGS: Record<BuildingType, BuildingDef> = {
   winery: {
-    id: 'winery',
+    type: 'winery',
     name: 'Blood Winery',
-    shortName: 'Winery',
-    description: 'Ferments vintage crimson reserves between waves.',
+    description: 'A vine-draped cellar with a glowing ruby press vat. Coins in Blood every wave and sweetens every kill.',
+    accent: '#FF1E42',
+    lv1Cost: 80,
+    lv2Cost: 120,
     lv1: {
-      cost: 80,
-      incomePerWave: 28,
-      killBloodBonus: 0.12,
-      perkLabel: '+28/wave · +12% kill Blood',
+      name: 'Blood Winery',
+      income: 25,
+      perkLabel: '+10% Blood from all kills',
+      perkValue: 0.1,
+      description: 'Barrel cellar with a steep vine-draped roof and ruby press vat.',
     },
     lv2: {
-      cost: 120,
-      incomePerWave: 60,
-      killBloodBonus: 0.24,
-      perkLabel: '+60/wave · +24% kill Blood',
+      name: 'Blood Winery II',
+      income: 55,
+      perkLabel: '+20% Blood from all kills',
+      perkValue: 0.2,
+      description: 'Adds a wine tower and crimson banners. +55 Blood each wave.',
     },
   },
   apothecary: {
-    id: 'apothecary',
+    type: 'apothecary',
     name: 'Gloom-Lantern Apothecary',
-    shortName: 'Apothecary',
-    description: 'Warm amber poultices mend the village gate after every wave.',
+    description: 'A bay-window cottage with a warm herb greenhouse. Mends the village gate after every wave.',
+    accent: '#5CFFB0',
+    lv1Cost: 70,
+    lv2Cost: 105,
     lv1: {
-      cost: 70,
-      incomePerWave: 18,
-      gateHealPerWave: 2,
-      perkLabel: '+18/wave · +2 Gate HP/wave',
+      name: 'Gloom-Lantern Apothecary',
+      income: 15,
+      perkLabel: 'Repairs +2 Gate HP after each wave',
+      perkValue: 2,
+      description: 'Curved bay-window cottage with an emerald-amber herb greenhouse and lantern sign.',
     },
     lv2: {
-      cost: 105,
-      incomePerWave: 40,
-      gateHealPerWave: 5,
-      perkLabel: '+40/wave · +5 Gate HP/wave',
+      name: 'Gloom-Lantern Apothecary II',
+      income: 35,
+      perkLabel: 'Repairs +4 Gate HP after each wave',
+      perkValue: 4,
+      description: 'Adds an alchemical chimney and brighter lantern arch. +35 Blood each wave.',
     },
   },
   belfry: {
-    id: 'belfry',
+    type: 'belfry',
     name: 'Village Belfry',
-    shortName: 'Belfry',
-    description: 'Chimes quicken your vampiric spells across the valley.',
+    description: 'A gothic timber-and-stone clock tower with a swinging bronze bell. Its chimes hasten your spells.',
+    accent: '#FFD166',
+    lv1Cost: 75,
+    lv2Cost: 110,
     lv1: {
-      cost: 75,
-      incomePerWave: 18,
-      spellCooldownReduction: 0.15,
-      perkLabel: '+18/wave · -15% Spell CD',
+      name: 'Village Belfry',
+      income: 15,
+      perkLabel: '-15% Active Spell Cooldowns',
+      perkValue: 0.15,
+      description: 'Tall gothic clock tower with a swinging bronze bell.',
     },
     lv2: {
-      cost: 110,
-      incomePerWave: 40,
-      spellCooldownReduction: 0.28,
-      perkLabel: '+40/wave · -28% Spell CD',
-    },
-  },
-  foundry: {
-    id: 'foundry',
-    name: 'Blood-Iron Foundry',
-    shortName: 'Foundry',
-    description: 'Molten crimson forges temper the blades and lenses of every tower.',
-    lv1: {
-      cost: 90,
-      incomePerWave: 15,
-      towerDamageBonus: 0.1,
-      perkLabel: '+15/wave · +10% Tower DMG',
-    },
-    lv2: {
-      cost: 140,
-      incomePerWave: 32,
-      towerDamageBonus: 0.22,
-      perkLabel: '+32/wave · +22% Tower DMG',
-    },
-  },
-  manor: {
-    id: 'manor',
-    name: 'Nightshade Manor',
-    shortName: 'Manor',
-    description: 'Elder coven library magnifying all active blood-magic rituals.',
-    lv1: {
-      cost: 85,
-      incomePerWave: 22,
-      spellPowerBonus: 0.3,
-      perkLabel: '+22/wave · +30% Spell Power',
-    },
-    lv2: {
-      cost: 130,
-      incomePerWave: 50,
-      spellPowerBonus: 0.65,
-      perkLabel: '+50/wave · +65% Spell Power',
+      name: 'Village Belfry II',
+      income: 35,
+      perkLabel: '-25% Active Spell Cooldowns',
+      perkValue: 0.25,
+      description: 'Crowned with a pointed iron spire and glowing gold belfry windows. +35 Blood each wave.',
     },
   },
 };
 
-export const SPELL_DEFS: Record<SpellId, SpellDef> = {
-  blood_mist: {
-    id: 'blood_mist',
+export const BUILDING_ORDER: BuildingType[] = ['winery', 'apothecary', 'belfry'];
+
+export function buildingDef(type: BuildingType): BuildingDef {
+  return BUILDINGS[type];
+}
+
+export function buildingIncome(type: BuildingType, level: 0 | 1 | 2): number {
+  const def = BUILDINGS[type];
+  return level === 2 ? def.lv2.income : level === 1 ? def.lv1.income : 0;
+}
+
+export function buildingPerkValue(type: BuildingType, level: 0 | 1 | 2): number {
+  const def = BUILDINGS[type];
+  return level === 2 ? def.lv2.perkValue : level === 1 ? def.lv1.perkValue : 0;
+}
+
+/** Aggregate civic perks across every built village building. */
+export function getCivicPerks(
+  buildings: { type: BuildingType; level: 0 | 1 | 2 }[],
+): { killBloodBonus: number; gateRepair: number; spellCooldownReduction: number } {
+  let killBloodBonus = 0;
+  let gateRepair = 0;
+  let spellCooldownReduction = 0;
+  for (const b of buildings) {
+    if (b.level <= 0) continue;
+    if (b.type === 'winery') killBloodBonus = Math.max(killBloodBonus, buildingPerkValue('winery', b.level));
+    else if (b.type === 'apothecary') gateRepair = Math.max(gateRepair, buildingPerkValue('apothecary', b.level));
+    else if (b.type === 'belfry') spellCooldownReduction = Math.max(spellCooldownReduction, buildingPerkValue('belfry', b.level));
+  }
+  return { killBloodBonus, gateRepair, spellCooldownReduction };
+}
+
+/* ------------------------------------------------------------------ */
+/* Active vampire spells                                               */
+/* ------------------------------------------------------------------ */
+
+export const SPELLS: Record<SpellId, SpellDef> = {
+  mist: {
+    id: 'mist',
     name: 'Blood Mist',
     hotkey: '1',
-    cooldown: 18,
-    radius: 3.8,
-    duration: 5.5,
-    slowAmount: 0.55,
-    description: 'Vortex crimson fog slows humans by 55% and silences Witch Hunter & Arbalest.',
+    cooldown: 20,
+    description:
+      'Blankets a 3.2u area in crimson fog for 5s. Humans inside are slowed 50% (stacks multiplicatively, 75% cap) and all auras, wards, healing & smites are silenced.',
+    accent: '#FF1E42',
   },
-  crimson_swoop: {
-    id: 'crimson_swoop',
+  swoop: {
+    id: 'swoop',
     name: 'Crimson Swoop',
     hotkey: '2',
-    cooldown: 28,
-    radius: 3.0,
-    duration: 0.48,
-    damage: 110,
-    executeThreshold: 0.18,
-    executeBonusBlood: 6,
-    arcLength: 6.2,
-    arcWidth: 3.0,
-    description: 'Triple crescent slash (110 AP dmg); executes foes below 18% HP (+6 Blood).',
+    cooldown: 35,
+    description:
+      'A sweeping crescent slash (5.0u x 2.6u) dealing 85 armor-piercing damage. Instantly executes enemies left below 15% HP for +5 bonus Blood.',
+    accent: '#FF5A7A',
   },
-  blood_eclipse: {
-    id: 'blood_eclipse',
-    name: 'Blood Eclipse',
+  nova: {
+    id: 'nova',
+    name: 'Blood Nova',
     hotkey: '3',
-    cooldown: 42,
-    radius: 4.4,
-    duration: 2.8,
-    damage: 78,
-    meteorCount: 9,
-    description: 'Calls a Blood Moon raining 9 crimson meteors across the zone (78 AP dmg each).',
+    cooldown: 45,
+    description:
+      'Detonates a 3.6u crimson nova dealing 140 armor-piercing damage and stunning every non-boss enemy for 1.2s. Ignites foes for 10 dmg/s over 3s.',
+    accent: '#FF3860',
   },
-  coven_verdict: {
-    id: 'coven_verdict',
-    name: 'Coven Verdict',
+  bloodmoon: {
+    id: 'bloodmoon',
+    name: 'Blood Moon',
     hotkey: '4',
-    cooldown: 48,
-    radius: 4.0,
-    duration: 0.85,
-    damage: 135,
-    stunDuration: 2.2,
-    armorShred: 8,
-    bloodPerHit: 4,
-    description: 'Coffin spikes & light pillar stun (2.2s), shatter 8 armor & drain +4 Blood/hit.',
+    cooldown: 60,
+    description:
+      'The crimson moon rises for 8s: all towers gain +40% attack speed, all humans are slowed 20%, and every kill grants +25% Blood.',
+    accent: '#FFB347',
   },
 };
 
-export const WARCAMP_STAGE_NAMES: Record<1 | 2 | 3, string> = {
-  1: 'Scouting Camp',
-  2: 'Siege Outpost',
-  3: 'Crusade Fortress',
-};
+export const SPELL_MIST = {
+  radius: 3.2,
+  duration: 5.0,
+  slow: 0.5,
+} as const;
+
+export const SPELL_SWOOP = {
+  damage: 85,
+  executeThreshold: 0.15,
+  executeBonusBlood: 5,
+  length: 5.0,
+  width: 2.6,
+  halfLength: 2.5,
+  halfWidth: 1.3,
+  cooldown: 35,
+} as const;
+
+export const SPELL_NOVA = {
+  radius: 3.6,
+  damage: 140,
+  stunDuration: 1.2,
+  burnDps: 10,
+  burnDuration: 3.0,
+} as const;
+
+export const SPELL_BLOODMOON = {
+  duration: 8.0,
+  towerHaste: 0.4,
+  enemySlow: 0.2,
+  killBloodBonus: 0.25,
+} as const;
+
+export const SPELL_ORDER: SpellId[] = ['mist', 'swoop', 'nova', 'bloodmoon'];
+
+/** Effective cooldown after civic Belfry + Codex covenant bonuses (capped at -65%). */
+export function spellCooldownFor(spell: SpellId, cooldownReduction: number): number {
+  return SPELLS[spell].cooldown * (1 - Math.min(0.65, Math.max(0, cooldownReduction)));
+}
+
+/* ------------------------------------------------------------------ */
+/* 10-wave escalation curve                                            */
+/* ------------------------------------------------------------------ */
 
 export const WAVES: WaveDef[] = [
   {
-    waveNumber: 1,
-    warcampStage: 1,
-    title: 'First Probe',
-    prepTime: 20,
+    wave: 1,
+    title: 'First Sparks',
+    lesson: 'Place your first tower & drink in the cozy village.',
+    groups: [{ type: 'militia', count: 8, spacing: 1.1 }],
+  },
+  {
+    wave: 2,
+    title: 'Torchlight',
+    lesson: 'Fast sprinters reward splash and slows.',
     groups: [
-      { enemyType: 'militia', count: 10, interval: 0.95, startDelay: 0.2 },
+      { type: 'militia', count: 10, spacing: 0.95 },
+      { type: 'torchbearer', count: 4, spacing: 0.7, delay: 2.0 },
     ],
   },
   {
-    waveNumber: 2,
-    warcampStage: 1,
-    title: 'Torches at Dusk',
-    prepTime: 22,
+    wave: 3,
+    title: 'Burning Fields',
+    lesson: 'Crossbowmen shoot your towers offline — spread your defenses and cut them down fast.',
     groups: [
-      { enemyType: 'militia', count: 12, interval: 0.8, startDelay: 0.2 },
-      { enemyType: 'torchbearer', count: 6, interval: 0.65, startDelay: 4.8, laneSplit: true },
+      { type: 'militia', count: 8, spacing: 0.8 },
+      { type: 'torchbearer', count: 4, spacing: 0.36, delay: 1.4 },
+      { type: 'crossbowman', count: 2, spacing: 1.9, delay: 1.6 },
+      { type: 'torchbearer', count: 4, spacing: 0.36, delay: 1.2 },
     ],
   },
   {
-    waveNumber: 3,
-    warcampStage: 1,
-    title: 'Mob & Bolts',
-    prepTime: 22,
+    wave: 4,
+    title: 'Steel Oath',
+    lesson: 'Heavy silver armor arrives — the warcamp raises its palisade!',
     groups: [
-      { enemyType: 'militia', count: 10, interval: 0.68, startDelay: 0.2, laneSplit: true },
-      { enemyType: 'arbalest', count: 3, interval: 2.4, startDelay: 2.6 },
-      { enemyType: 'torchbearer', count: 8, interval: 0.56, startDelay: 4.5, laneSplit: true },
+      { type: 'militia', count: 6, spacing: 0.85 },
+      { type: 'knight', count: 2, spacing: 2.2, delay: 1.6 },
+      { type: 'crossbowman', count: 2, spacing: 1.8, delay: 1.4 },
+      { type: 'militia', count: 4, spacing: 0.7, delay: 1.5 },
     ],
   },
   {
-    waveNumber: 4,
-    warcampStage: 2,
-    title: 'Steel Arrives',
-    prepTime: 24,
+    wave: 5,
+    title: 'Hammer and Flame',
+    lesson: 'Zealots burst with healing & haste when slain. Focus them down at range.',
     groups: [
-      { enemyType: 'militia', count: 8, interval: 0.72, startDelay: 0.2 },
-      { enemyType: 'knight', count: 3, interval: 2.2, startDelay: 3.0 },
-      { enemyType: 'arbalest', count: 3, interval: 2.1, startDelay: 5.5, laneSplit: true },
+      { type: 'torchbearer', count: 10, spacing: 0.5 },
+      { type: 'zealot', count: 3, spacing: 0.8, delay: 1.2 },
+      { type: 'knight', count: 3, spacing: 1.8, delay: 1.8 },
     ],
   },
   {
-    waveNumber: 5,
-    warcampStage: 2,
-    title: 'Inquisitor Vanguard',
-    prepTime: 26,
+    wave: 6,
+    title: 'Censer and Ash',
+    lesson: 'War Chaplains ward nearby humans with armor & slow resistance. Silence them with Blood Mist or Disruptor targeting.',
     groups: [
-      { enemyType: 'torchbearer', count: 10, interval: 0.52, startDelay: 0.2, laneSplit: true },
-      { enemyType: 'inquisitor', count: 1, interval: 1.0, startDelay: 3.2 },
-      { enemyType: 'knight', count: 3, interval: 2.0, startDelay: 5.5 },
-      { enemyType: 'militia', count: 8, interval: 0.6, startDelay: 7.5, laneSplit: true },
+      { type: 'militia', count: 8, spacing: 0.8 },
+      { type: 'cleric', count: 2, spacing: 2.6, delay: 1.4 },
+      { type: 'witch_hunter', count: 2, spacing: 2.4, delay: 1.5 },
+      { type: 'knight', count: 2, spacing: 2.0, delay: 1.4 },
     ],
   },
   {
-    waveNumber: 6,
-    warcampStage: 2,
-    title: 'Censer & Shield',
-    prepTime: 24,
+    wave: 7,
+    title: 'The Long Procession',
+    lesson: 'High tempo punishes thin AoE coverage. Chain lightning and cone flames shine.',
     groups: [
-      { enemyType: 'militia', count: 10, interval: 0.65, startDelay: 0.2, laneSplit: true },
-      { enemyType: 'witch_hunter', count: 3, interval: 2.9, startDelay: 2.0 },
-      { enemyType: 'arbalest', count: 4, interval: 1.9, startDelay: 3.2, laneSplit: true },
-      { enemyType: 'knight', count: 3, interval: 2.0, startDelay: 5.2 },
+      { type: 'torchbearer', count: 14, spacing: 0.4 },
+      { type: 'zealot', count: 4, spacing: 0.7, delay: 1.2 },
+      { type: 'witch_hunter', count: 3, spacing: 2.0, delay: 1.4 },
+      { type: 'crossbowman', count: 3, spacing: 1.6, delay: 1.5 },
+      { type: 'militia', count: 8, spacing: 0.55, delay: 1.4 },
     ],
   },
   {
-    waveNumber: 7,
-    warcampStage: 2,
-    title: 'Crimson Rush',
-    prepTime: 24,
+    wave: 8,
+    title: 'Crusade Fortress',
+    lesson: 'The warcamp becomes a crusade fortress. Templar Paladins raise recharging holy shields — burst them down!',
     groups: [
-      { enemyType: 'torchbearer', count: 16, interval: 0.42, startDelay: 0.2, laneSplit: true },
-      { enemyType: 'witch_hunter', count: 3, interval: 2.5, startDelay: 2.4 },
-      { enemyType: 'arbalest', count: 4, interval: 1.8, startDelay: 3.8, laneSplit: true },
-      { enemyType: 'militia', count: 10, interval: 0.54, startDelay: 5.0 },
+      { type: 'knight', count: 5, spacing: 1.6, delay: 0.6 },
+      { type: 'paladin', count: 2, spacing: 3.2, delay: 1.6 },
+      { type: 'cleric', count: 2, spacing: 2.8, delay: 1.6 },
+      { type: 'witch_hunter', count: 3, spacing: 1.9, delay: 1.5 },
+      { type: 'militia', count: 10, spacing: 0.48, delay: 1.4 },
     ],
   },
   {
-    waveNumber: 8,
-    warcampStage: 3,
-    title: 'Crusade Vanguard',
-    prepTime: 26,
+    wave: 9,
+    title: 'Storm of Steel',
+    lesson: 'A Siege Ram shrugs off stuns and roots. Bring armor-piercing beams, harpoons and fire.',
     groups: [
-      { enemyType: 'knight', count: 6, interval: 1.7, startDelay: 0.2, laneSplit: true },
-      { enemyType: 'witch_hunter', count: 4, interval: 2.4, startDelay: 2.0 },
-      { enemyType: 'arbalest', count: 5, interval: 1.6, startDelay: 3.6, laneSplit: true },
-      { enemyType: 'militia', count: 12, interval: 0.48, startDelay: 5.0, laneSplit: true },
+      { type: 'torchbearer', count: 16, spacing: 0.36 },
+      { type: 'knight', count: 6, spacing: 1.35, delay: 1.3 },
+      { type: 'battering_ram', count: 1, spacing: 1.5, delay: 1.5 },
+      { type: 'crossbowman', count: 3, spacing: 1.4, delay: 1.4 },
+      { type: 'witch_hunter', count: 4, spacing: 1.6, delay: 1.3 },
+      { type: 'paladin', count: 2, spacing: 3.0, delay: 1.6 },
     ],
   },
   {
-    waveNumber: 9,
-    warcampStage: 3,
-    title: 'Purge of Dawn',
-    prepTime: 26,
+    wave: 10,
+    title: 'Grand Crusade',
+    lesson: 'The Grand Inquisitor leads everything they have. Time Blood Mist, Blood Moon and Crimson Swoop — hold the gate!',
     groups: [
-      { enemyType: 'torchbearer', count: 18, interval: 0.36, startDelay: 0.2, laneSplit: true },
-      { enemyType: 'knight', count: 7, interval: 1.5, startDelay: 2.0, laneSplit: true },
-      { enemyType: 'witch_hunter', count: 5, interval: 2.0, startDelay: 3.0 },
-      { enemyType: 'arbalest', count: 5, interval: 1.6, startDelay: 4.5, laneSplit: true },
-    ],
-  },
-  {
-    waveNumber: 10,
-    warcampStage: 3,
-    title: 'The Grand Crusade',
-    prepTime: 28,
-    groups: [
-      { enemyType: 'militia', count: 14, interval: 0.4, startDelay: 0.2, laneSplit: true },
-      { enemyType: 'inquisitor', count: 1, interval: 1.0, startDelay: 2.8 },
-      { enemyType: 'knight', count: 8, interval: 1.35, startDelay: 3.8, laneSplit: true },
-      { enemyType: 'witch_hunter', count: 5, interval: 1.8, startDelay: 5.0 },
-      { enemyType: 'arbalest', count: 6, interval: 1.4, startDelay: 6.2, laneSplit: true },
-      { enemyType: 'inquisitor', count: 1, interval: 1.0, startDelay: 9.5 },
-      { enemyType: 'torchbearer', count: 16, interval: 0.34, startDelay: 11.0, laneSplit: true },
+      { type: 'militia', count: 12, spacing: 0.52 },
+      { type: 'inquisitor', count: 1, spacing: 1.0, delay: 2.4 },
+      { type: 'knight', count: 8, spacing: 1.2, delay: 1.8 },
+      { type: 'cleric', count: 2, spacing: 2.2, delay: 1.3 },
+      { type: 'paladin', count: 2, spacing: 3.0, delay: 1.4 },
+      { type: 'witch_hunter', count: 5, spacing: 1.5, delay: 1.2 },
+      { type: 'battering_ram', count: 1, spacing: 1.0, delay: 1.8 },
+      { type: 'torchbearer', count: 14, spacing: 0.3, delay: 1.6 },
     ],
   },
 ];
+
+export function waveDef(waveNumber: number): WaveDef {
+  return WAVES[Math.min(Math.max(waveNumber, 1), WAVES.length) - 1];
+}
+
+export function warcampStageForWave(waveNumber: number): WarcampStage {
+  if (waveNumber <= 3) return 1;
+  if (waveNumber <= 7) return 2;
+  return 3;
+}
+
+export function warcampStageName(stage: number): string {
+  return stage === 1 ? 'Scouting Camp' : stage === 2 ? 'Siege Outpost' : 'Crusade Fortress';
+}
+
+export function warcampStageSubtitle(stage: WarcampStage): string {
+  if (stage === 1) return 'Canvas tents & a roaring campfire';
+  if (stage === 2) return 'Timber palisade, watchtowers & field forge';
+  return 'Spiked barricades, war pavilion & holy braziers';
+}
+
+/** Total count and type breakdown for a wave (used by HUD badges / hover cards). */
+export function waveComposition(waveNumber: number): { type: EnemyType; count: number }[] {
+  const def = waveDef(waveNumber);
+  const map = new Map<EnemyType, number>();
+  for (const g of def.groups) map.set(g.type, (map.get(g.type) ?? 0) + g.count);
+  return ENEMY_ORDER.filter((t) => map.has(t)).map((type) => ({ type, count: map.get(type)! }));
+}
+
+export function waveTotalCount(waveNumber: number): number {
+  return waveDef(waveNumber).groups.reduce((sum, g) => sum + g.count, 0);
+}
+
+/**
+ * Compress the next wave into at most `maxCount` representative staging
+ * figurines, preserving the order in which groups will march.
+ */
+export function stagingRosterForWave(waveNumber: number, maxCount = 16): EnemyType[] {
+  const expanded: EnemyType[] = [];
+  for (const g of waveDef(waveNumber).groups) {
+    for (let i = 0; i < g.count; i++) expanded.push(g.type);
+  }
+  if (expanded.length <= maxCount) return expanded;
+  const out: EnemyType[] = [];
+  let last = -1;
+  for (let i = 0; i < maxCount; i++) {
+    let idx = Math.round((i * (expanded.length - 1)) / (maxCount - 1));
+    if (idx === last) idx = Math.min(expanded.length - 1, idx + 1);
+    last = idx;
+    out.push(expanded[idx]);
+  }
+  return out;
+}
+
+/** True for enemies whose attacks can be interrupted by Blood Mist. */
+export function isAuraEnemy(type: EnemyType): boolean {
+  return AURA_ENEMIES.includes(type);
+}
+
+/** True for enemies that count as "armored or disruptor" for bonus damage. */
+export function isBonusVulnerable(type: EnemyType): boolean {
+  return ENEMIES[type].armor >= 4 || AURA_ENEMIES.includes(type) || type === 'paladin' || type === 'battering_ram' || type === 'inquisitor';
+}

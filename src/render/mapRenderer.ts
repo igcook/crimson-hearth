@@ -1,820 +1,770 @@
 import * as THREE from 'three';
-import { PALETTE } from '../data/palette';
-import type { MapPathing } from '../sim/pathing';
-import type { BridgeDef, MapDefinition } from '../types';
-import type { MeshFactory } from './meshFactory';
-import { createCelMaterial } from './shaders/celMaterial';
-import { createMistMaterial, createRadialGlowMaterial, createWaterMaterial } from './shaders/vfxShaders';
+import { HDR, PALETTE } from '../data/palette';
+import { hvToWorld, worldToHv } from '../data/maps';
+import type { MapDefinition, MapTheme, RavineDef } from '../types';
+import { getMapLanes, type Lane } from '../sim/pathing';
+import {
+  MeshKit,
+  buildCottage,
+  buildPlotPad,
+  buildProp,
+  buildVillageGate,
+  buildWarcamp,
+  type GateView,
+  type WarcampView,
+} from './meshFactory';
 
-export interface FlickerLightEntry {
-  light: THREE.PointLight;
-  baseIntensity: number;
-  phase: number;
+/** Local mesh helper for static map geometry. */
+function sm(
+  geo: THREE.BufferGeometry,
+  mat: THREE.Material,
+  x = 0,
+  y = 0,
+  z = 0,
+  sx = 1,
+  sy = 1,
+  sz = 1,
+  rx = 0,
+  ry = 0,
+  rz = 0,
+  cast = true,
+  receive = true,
+): THREE.Mesh {
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, y, z);
+  m.scale.set(sx, sy, sz);
+  m.rotation.set(rx, ry, rz);
+  m.castShadow = cast;
+  m.receiveShadow = receive;
+  return m;
 }
 
-export interface ChimneySource {
-  x: number;
-  y: number;
-  z: number;
+function hash2(a: number, b: number, salt = 0): number {
+  const s = Math.sin(a * 127.1 + b * 311.7 + salt * 74.7) * 43758.5453;
+  return s - Math.floor(s);
 }
 
-export interface BuiltMapScene {
-  root: THREE.Group;
-  plotMeshes: Map<string, THREE.Group>;
-  plotHitboxes: THREE.Mesh[];
-  villageHitboxes: THREE.Mesh[];
-  warcampHitbox: THREE.Mesh;
-  warcampRefs: ReturnType<MeshFactory['createWarcamp']>;
-  gateRefs: ReturnType<MeshFactory['createVillageGate']>;
-  villageContainers: Map<string, THREE.Group>;
-  waterMaterials: THREE.ShaderMaterial[];
-  fogMaterials: THREE.ShaderMaterial[];
-  flickerLights: FlickerLightEntry[];
-  lanternGlows: THREE.Mesh[];
-  chimneySources: ChimneySource[];
-  fireflyPoints: THREE.Points;
-  fireflyBasePos: Float32Array;
-  emberPoints: THREE.Points;
-  emberBasePos: Float32Array;
-  dispose: () => void;
+/** Transform a local offset by an anchor yaw + position (Three.js Y-rotation convention). */
+function localToWorld(lx: number, ly: number, lz: number, ax: number, az: number, rotY: number): THREE.Vector3 {
+  const c = Math.cos(rotY);
+  const s = Math.sin(rotY);
+  return new THREE.Vector3(ax + lx * c + lz * s, ly, az - lx * s + lz * c);
 }
 
-// Seeded PRNG so every map has consistent, balanced rich clutter
-function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0;
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+interface ThemeStyle {
+  terrain: string;
+  terrainRim: string;
+  deep: string;
+  deepRim: string;
+  cobble: string;
+  cobbleRim: string;
+  cobbleDark: string;
+  cobbleDarkRim: string;
+  wall: string;
+  wallRim: string;
 }
 
-export function buildMapScene(
-  map: MapDefinition,
-  pathing: MapPathing,
-  factory: MeshFactory
-): BuiltMapScene {
-  const root = new THREE.Group();
-  const ownedGeos: THREE.BufferGeometry[] = [];
-  const ownedMats: THREE.Material[] = [];
-  const waterMaterials: THREE.ShaderMaterial[] = [];
-  const fogMaterials: THREE.ShaderMaterial[] = [];
-  const flickerLights: FlickerLightEntry[] = [];
-  const lanternGlows: THREE.Mesh[] = [];
-  const chimneySources: ChimneySource[] = [];
+/** Dark, cool and desaturated terrain tints per biome so HDR accents & VFX pop. */
+const THEME_STYLE: Record<MapTheme, ThemeStyle> = {
+  forest: {
+    terrain: '#222A2B', terrainRim: '#8FB8A8', deep: '#171F21', deepRim: '#6A8F88',
+    cobble: '#30353F', cobbleRim: '#9FB8D8', cobbleDark: '#242A33', cobbleDarkRim: '#7E98B0',
+    wall: '#151A1C', wallRim: '#7FA898',
+  },
+  ravine: {
+    terrain: '#222736', terrainRim: '#8FA8D8', deep: '#181C29', deepRim: '#6A7BA8',
+    cobble: PALETTE.cobble, cobbleRim: '#9FB4E8', cobbleDark: PALETTE.cobbleDark, cobbleDarkRim: '#8FA0D0',
+    wall: '#151724', wallRim: '#5F8CFF',
+  },
+  crossroads: {
+    terrain: '#262733', terrainRim: '#9FA8D0', deep: '#1A1C27', deepRim: '#737EA8',
+    cobble: '#343848', cobbleRim: '#A8B8E8', cobbleDark: '#272B3A', cobbleDarkRim: '#8894C0',
+    wall: '#181A24', wallRim: '#8F9CD0',
+  },
+  quarry: {
+    terrain: '#2A2529', terrainRim: '#D0967A', deep: '#1E1A1E', deepRim: '#A87660',
+    cobble: '#33323B', cobbleRim: '#C8B0A0', cobbleDark: '#25242C', cobbleDarkRim: '#9C8884',
+    wall: '#1A1518', wallRim: '#D8966A',
+  },
+  abbey: {
+    terrain: '#212A36', terrainRim: '#8FB0D8', deep: '#171E2A', deepRim: '#6A8FA8',
+    cobble: '#323A4A', cobbleRim: '#A0C0E0', cobbleDark: '#252C3A', cobbleDarkRim: '#7F98B8',
+    wall: '#141A24', wallRim: '#6F9CC8',
+  },
+};
 
-  const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
-    ownedGeos.push(g);
-    return g;
-  };
-  const trackMat = <T extends THREE.Material>(m: T): T => {
-    ownedMats.push(m);
-    return m;
-  };
-
-  // Theme-tinted rich ground palette
-  const themeGround =
-    map.theme === 'ravine'
-      ? 0x26324a
-      : map.theme === 'crossroads'
-      ? 0x2c2e46
-      : map.theme === 'cathedral'
-      ? 0x261e2e
-      : PALETTE.ground;
-  const themeOuter =
-    map.theme === 'ravine'
-      ? 0x151e30
-      : map.theme === 'crossroads'
-      ? 0x1a182b
-      : map.theme === 'cathedral'
-      ? 0x16101c
-      : PALETTE.groundOuter;
-
-  const width = map.bounds.maxX - map.bounds.minX + 12;
-  const depth = map.bounds.maxZ - map.bounds.minZ + 12;
-  const centerX = (map.bounds.minX + map.bounds.maxX) * 0.5;
-  const centerZ = (map.bounds.minZ + map.bounds.maxZ) * 0.5;
-  const minSlabX = centerX - width * 0.5;
-  const maxSlabX = centerX + width * 0.5;
-
-  const outerMat = trackMat(
-    createCelMaterial({
-      color: themeOuter,
-      pattern: 1,
-      patternScale: 0.24,
-      patternStrength: 0.22,
-      rimStrength: 0.05,
-    })
-  );
-  const groundMat = trackMat(
-    createCelMaterial({
-      color: themeGround,
-      pattern: 1,
-      patternScale: 0.34,
-      patternStrength: 0.36,
-      rimStrength: 0.11,
-    })
-  );
-  const rimMat = trackMat(
-    createCelMaterial({
-      color: PALETTE.groundRim,
-      pattern: 1,
-      patternScale: 0.6,
-      patternStrength: 0.2,
-      rimStrength: 0.08,
-    })
-  );
-  const cliffMat = trackMat(
-    createCelMaterial({
-      color: 0x1d2336,
-      pattern: 1,
-      patternScale: 0.65,
-      patternStrength: 0.32,
-      rimStrength: 0.14,
-    })
-  );
-
-  // 1. Stepped Terrain Slabs — split cleanly if a full-depth ravine river cuts across the map!
-  const river = map.waterPlanes && map.waterPlanes.length > 0 ? map.waterPlanes[0] : null;
-  if (river) {
-    const westEdge = river.x - river.width * 0.5;
-    const eastEdge = river.x + river.width * 0.5;
-    const outerMinX = minSlabX - 24;
-    const outerMaxX = maxSlabX + 24;
-
-    // West & East main plateau slabs
-    const wWidth = Math.max(2, westEdge - minSlabX);
-    const eWidth = Math.max(2, maxSlabX - eastEdge);
-    const slabW = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(wWidth, 2.8, depth)), groundMat);
-    slabW.position.set(minSlabX + wWidth * 0.5, -1.4, centerZ);
-    slabW.receiveShadow = true;
-    root.add(slabW);
-
-    const slabE = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(eWidth, 2.8, depth)), groundMat);
-    slabE.position.set(eastEdge + eWidth * 0.5, -1.4, centerZ);
-    slabE.receiveShadow = true;
-    root.add(slabE);
-
-    // Lower outer stepped cliff shelves (also split around the chasm!)
-    const owWidth = Math.max(2, westEdge - outerMinX);
-    const oeWidth = Math.max(2, outerMaxX - eastEdge);
-    const outerW = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(owWidth, 2.4, depth + 42)), outerMat);
-    outerW.position.set(outerMinX + owWidth * 0.5, -1.95, centerZ);
-    outerW.receiveShadow = true;
-    root.add(outerW);
-
-    const outerE = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(oeWidth, 2.4, depth + 42)), outerMat);
-    outerE.position.set(eastEdge + oeWidth * 0.5, -1.95, centerZ);
-    outerE.receiveShadow = true;
-    root.add(outerE);
-
-    // Stepped stone ledges framing chasm rims on both sides (full ravine length!)
-    const bankLen = depth + 42;
-    [westEdge, eastEdge].forEach((bx, side) => {
-      const sign = side === 0 ? -1 : 1;
-      const topCap = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.95, 0.34, depth + 0.6)), factory.mats.stoneLight);
-      topCap.position.set(bx + sign * 0.28, -0.02, centerZ);
-      topCap.receiveShadow = true;
-      root.add(topCap);
-
-      const midShelf = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.85, 2.2, bankLen)), cliffMat);
-      midShelf.position.set(bx - sign * 0.12, -1.3, centerZ);
-      root.add(midShelf);
-
-      // Jagged cliff buttresses plunging down into the glowing water!
-      const rngBank = mulberry32(771 + side * 99);
-      for (let z = centerZ - bankLen * 0.48; z <= centerZ + bankLen * 0.48; z += 4.2) {
-        const bw = 0.75 + rngBank() * 0.85;
-        const bh = 1.9 + rngBank() * 1.1;
-        const bd = 1.8 + rngBank() * 1.6;
-        const buttress = new THREE.Mesh(trackGeo(new THREE.DodecahedronGeometry(0.9, 0)), cliffMat);
-        buttress.position.set(bx - sign * (0.05 + bw * 0.2), -0.95, z);
-        buttress.scale.set(bw, bh, bd);
-        buttress.rotation.y = rngBank() * Math.PI;
-        root.add(buttress);
-      }
-    });
-
-    // Render ALL continuous water planes way below the cliff edge (seamless domain-warped fBM!)
-    const isBloodMoat = map.theme === 'cathedral';
-    for (const wp of map.waterPlanes!) {
-      const wMat = trackMat(
-        isBloodMoat
-          ? createWaterMaterial(
-              PALETTE.bloodMoatDeep,
-              PALETTE.bloodMoatMid,
-              PALETTE.bloodMoatGlow,
-              PALETTE.bloodMoatFoam
-            )
-          : createWaterMaterial(0x061329, 0x0e345c, 0x4aa8eb)
-      );
-      waterMaterials.push(wMat);
-      const wGeo = trackGeo(new THREE.PlaneGeometry(wp.width + 1.2, wp.depth));
-      wGeo.rotateX(-Math.PI / 2);
-      const water = new THREE.Mesh(wGeo, wMat);
-      water.position.set(wp.x, -0.92, wp.z);
-      water.userData.skipOutline = true;
-      root.add(water);
-
-      if (isBloodMoat) {
-        // Eerie crimson up-lights glowing out of the blood canal
-        [-14, 0, 14].forEach((cz, idx) => {
-          const glowLight = new THREE.PointLight(PALETTE.bloodMoatGlow, 22, 18, 1.5);
-          glowLight.position.set(wp.x, 0.25, cz);
-          root.add(glowLight);
-          flickerLights.push({ light: glowLight, baseIntensity: 22, phase: idx * 2.1 });
-        });
-      }
-    }
+function createAbyssFloorMaterial(kit: MeshKit, glow?: string): THREE.ShaderMaterial {
+  let glowA: THREE.Color;
+  let glowB: THREE.Color;
+  if (glow) {
+    const c = new THREE.Color(glow);
+    glowA = new THREE.Color(Math.max(0.05, c.r * 2.1), Math.max(0.05, c.g * 2.1), Math.max(0.05, c.b * 2.1));
+    const l = c.clone().lerp(new THREE.Color('#FFFFFF'), 0.42);
+    glowB = new THREE.Color(l.r * 2.5, l.g * 2.5, l.b * 2.5);
   } else {
-    // Standard unified valley plateau with layered stepped cliff shelves around perimeter
-    const outerSlab = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(width + 44, 2.2, depth + 44)),
-      outerMat
-    );
-    outerSlab.position.set(centerX, -1.78, centerZ);
-    outerSlab.receiveShadow = true;
-    root.add(outerSlab);
-
-    const rim = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(width + 2.4, 1.5, depth + 2.4)),
-      rimMat
-    );
-    rim.position.set(centerX, -1.45, centerZ);
-    root.add(rim);
-
-    const slab = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(width, 2.2, depth)),
-      groundMat
-    );
-    slab.position.set(centerX, -1.1, centerZ);
-    slab.receiveShadow = true;
-    root.add(slab);
+    glowA = new THREE.Color(0.22, 0.48, 2.4); // abyssal blue
+    glowB = new THREE.Color(1.25, 0.42, 2.6); // violet eldritch shimmer
   }
-
-  // Layered rocky cliff outcrops framing the plateau rim (breaks up flat box edges!)
-  const rngRim = mulberry32(map.id.length * 419 + 17);
-  for (let i = 0; i < 42; i++) {
-    const t = i / 42;
-    const edge = i % 4;
-    let x = centerX;
-    let z = centerZ;
-    if (edge === 0) {
-      x = minSlabX + (t * 4 % 1) * width;
-      z = centerZ - depth * 0.5 - 0.8;
-    } else if (edge === 1) {
-      x = minSlabX + (t * 4 % 1) * width;
-      z = centerZ + depth * 0.5 + 0.8;
-    } else if (edge === 2) {
-      x = minSlabX - 0.8;
-      z = centerZ - depth * 0.5 + (t * 4 % 1) * depth;
-    } else {
-      x = maxSlabX + 0.8;
-      z = centerZ - depth * 0.5 + (t * 4 % 1) * depth;
-    }
-    if (river && Math.abs(x - river.x) < river.width * 0.5 + 1.4) continue;
-    const rock = new THREE.Mesh(trackGeo(new THREE.DodecahedronGeometry(1.1 + rngRim() * 0.9, 0)), cliffMat);
-    rock.position.set(x, -0.55 - rngRim() * 0.45, z);
-    rock.scale.set(1.6 + rngRim() * 0.9, 0.85 + rngRim() * 0.55, 1.3 + rngRim() * 0.8);
-    rock.rotation.y = rngRim() * Math.PI;
-    root.add(rock);
-  }
-
-  // 2. Grand Carved Cobblestone Roads with Dark Stone Curb Borders
-  const mainRoadMat = trackMat(
-    createCelMaterial({
-      color: map.theme === 'cathedral' ? 0x52465a : PALETTE.road,
-      pattern: 3,
-      patternScale: 0.92,
-      patternStrength: 0.4,
-      rimStrength: 0.11,
-    })
-  );
-  const shortcutRoadMat = trackMat(
-    createCelMaterial({
-      color: PALETTE.shortcutRoad,
-      pattern: 3,
-      patternScale: 1.15,
-      patternStrength: 0.44,
-      rimStrength: 0.12,
-    })
-  );
-  const borderMat = trackMat(
-    createCelMaterial({
-      color: PALETTE.roadBorder,
-      rimStrength: 0.06,
-    })
-  );
-
-  for (const lane of pathing.laneList) {
-    const borderGeo = trackGeo(buildRibbonGeometry(lane.samples, lane.width + 0.58, 0.03));
-    const borderMesh = new THREE.Mesh(borderGeo, borderMat);
-    borderMesh.receiveShadow = true;
-    borderMesh.userData.skipOutline = true;
-    root.add(borderMesh);
-
-    const roadGeo = trackGeo(buildRibbonGeometry(lane.samples, lane.width, 0.055));
-    const roadMesh = new THREE.Mesh(roadGeo, lane.isShortcut ? shortcutRoadMat : mainRoadMat);
-    roadMesh.receiveShadow = true;
-    roadMesh.userData.skipOutline = true;
-    root.add(roadMesh);
-  }
-
-  // 3. Grand Gothic Arched Stone Viaduct Bridges (Map 2)
-  if (map.bridges) {
-    for (const br of map.bridges) {
-      root.add(buildViaductBridge(br, factory, trackGeo));
-    }
-  }
-
-  // 4. Fixed Tower Plots + raycast hitboxes
-  const plotMeshes = new Map<string, THREE.Group>();
-  const plotHitboxes: THREE.Mesh[] = [];
-  const hitboxGeo = trackGeo(new THREE.CylinderGeometry(1.36, 1.36, 2.5, 8));
-  const hitboxMat = trackMat(new THREE.MeshBasicMaterial({ visible: false }));
-
-  for (const plot of map.towerPlots) {
-    const plinth = factory.createTowerPlinth();
-    plinth.position.set(plot.x, 0, plot.z);
-    root.add(plinth);
-    plotMeshes.set(plot.id, plinth);
-
-    const hit = new THREE.Mesh(hitboxGeo, hitboxMat);
-    hit.position.set(plot.x, 1.15, plot.z);
-    hit.userData.plotId = plot.id;
-    hit.userData.skipOutline = true;
-    root.add(hit);
-    plotHitboxes.push(hit);
-  }
-
-  // 5. Fortified Citadel Gatehouse & 8 Multi-Story Gothic Cottages
-  const gateRefs = factory.createVillageGate();
-  gateRefs.group.position.set(map.villageGateAnchor.x, 0, map.villageGateAnchor.z);
-  gateRefs.group.rotation.y = map.villageGateAnchor.rotationY;
-  root.add(gateRefs.group);
-
-  map.cottages.forEach((cotAnchor, idx) => {
-    const cot = factory.createCottage(idx % 4);
-    cot.position.set(cotAnchor.x, 0, cotAnchor.z);
-    cot.rotation.y = cotAnchor.rotationY;
-    root.add(cot);
-    const ch = cot.userData.chimneyOffset as { x: number; y: number; z: number } | undefined;
-    if (ch) {
-      const cos = Math.cos(cotAnchor.rotationY);
-      const sin = Math.sin(cotAnchor.rotationY);
-      chimneySources.push({
-        x: cotAnchor.x + ch.x * cos + ch.z * sin,
-        y: ch.y,
-        z: cotAnchor.z - ch.x * sin + ch.z * cos,
-      });
-    }
-  });
-
-  // 6. 5 Village Civic Building Plots
-  const villageContainers = new Map<string, THREE.Group>();
-  const villageHitboxes: THREE.Mesh[] = [];
-  const vHitGeo = trackGeo(new THREE.CylinderGeometry(2.0, 2.0, 3.0, 8));
-  for (const vp of map.villagePlots) {
-    const container = new THREE.Group();
-    container.position.set(vp.x, 0, vp.z);
-    container.rotation.y = vp.rotationY ?? 0;
-    container.add(factory.createVillageBuilding(vp.buildingType, 0));
-    root.add(container);
-    villageContainers.set(vp.id, container);
-
-    const hit = new THREE.Mesh(vHitGeo, hitboxMat);
-    hit.position.set(vp.x, 1.3, vp.z);
-    hit.userData.villagePlotId = vp.id;
-    hit.userData.skipOutline = true;
-    root.add(hit);
-    villageHitboxes.push(hit);
-  }
-
-  // 7. Grand Escalating Human Warcamp
-  const warcampRefs = factory.createWarcamp();
-  warcampRefs.group.position.set(map.warcampAnchor.x, 0, map.warcampAnchor.z);
-  warcampRefs.group.rotation.y = map.warcampAnchor.rotationY;
-  root.add(warcampRefs.group);
-
-  const warcampHitGeo = trackGeo(new THREE.CylinderGeometry(5.5, 5.5, 4.4, 8));
-  const warcampHitbox = new THREE.Mesh(warcampHitGeo, hitboxMat);
-  warcampHitbox.position.set(map.warcampAnchor.x, 2.0, map.warcampAnchor.z);
-  warcampHitbox.userData.isWarcamp = true;
-  warcampHitbox.userData.skipOutline = true;
-  root.add(warcampHitbox);
-
-  // 8. Handcrafted Props + spaced warm local PointLights (max 10) + soft atmospheric glow halos
-  const placedLightPos: THREE.Vector2[] = [];
-  const haloGeo = trackGeo(new THREE.PlaneGeometry(2.6, 2.6));
-  const amberHaloMat = trackMat(createRadialGlowMaterial(PALETTE.lanternAmber, 0.85));
-  const torchHaloMat = trackMat(createRadialGlowMaterial(PALETTE.torchLight, 0.95));
-  const bloodHaloMat = trackMat(createRadialGlowMaterial(PALETTE.crimsonBright, 0.9));
-
-  map.props.forEach((propDef, propIdx) => {
-    const prop = factory.createProp(propDef.type, propIdx);
-    prop.position.set(propDef.x, 0, propDef.z);
-    prop.rotation.y = propDef.rotationY ?? 0;
-    if (propDef.scale) prop.scale.setScalar(propDef.scale);
-    root.add(prop);
-
-    // Lightweight billboarded radial halo for lanterns, braziers & blood obelisks
-    if (propDef.type === 'lantern_post' || propDef.type === 'brazier' || propDef.type === 'blood_obelisk') {
-      const s = propDef.scale ?? 1;
-      const haloMat =
-        propDef.type === 'brazier'
-          ? torchHaloMat
-          : propDef.type === 'blood_obelisk'
-          ? bloodHaloMat
-          : amberHaloMat;
-      const halo = new THREE.Mesh(haloGeo, haloMat);
-      const hy = propDef.type === 'brazier' ? 1.48 * s : propDef.type === 'blood_obelisk' ? 2.65 * s : 2.38 * s;
-      halo.position.set(propDef.x, hy, propDef.z);
-      halo.scale.setScalar(propDef.type === 'brazier' ? 1.15 * s : propDef.type === 'blood_obelisk' ? 1.05 * s : 0.92 * s);
-      halo.userData.baseScale = halo.scale.x;
-      halo.userData.phase = propIdx * 1.37;
-      halo.userData.skipOutline = true;
-      root.add(halo);
-      lanternGlows.push(halo);
-    }
-
-    if (
-      placedLightPos.length < 10 &&
-      (propDef.type === 'brazier' || propDef.type === 'lantern_post' || propDef.type === 'fountain')
-    ) {
-      const tooClose = placedLightPos.some(
-        (p) => Math.hypot(p.x - propDef.x, p.y - propDef.z) < 7.5
-      );
-      if (!tooClose) {
-        const isFountain = propDef.type === 'fountain';
-        const isBrazier = propDef.type === 'brazier';
-        const baseIntensity = isFountain ? 15 : isBrazier ? 19 : 12;
-        const pLight = new THREE.PointLight(
-          isFountain ? PALETTE.crimson : isBrazier ? PALETTE.torchLight : PALETTE.lanternAmber,
-          baseIntensity,
-          isFountain ? 12 : 14,
-          1.4
-        );
-        pLight.position.set(propDef.x, isBrazier ? 1.5 : isFountain ? 1.9 : 2.6, propDef.z);
-        root.add(pLight);
-        placedLightPos.push(new THREE.Vector2(propDef.x, propDef.z));
-        flickerLights.push({ light: pLight, baseIntensity, phase: propIdx * 1.9 });
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uGlowA: { value: glowA },
+      uGlowB: { value: glowB },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
       }
-    }
-  });
-
-  // 9. Dense Deterministic Open-Pocket Dressing & Outer Framing Forest
-  const rng = mulberry32(map.id.length * 1337 + 42);
-  const occupiedCheck = (x: number, z: number, pad: number): boolean => {
-    if (pathing.isPointNearRoad(x, z, pad)) return true;
-    if (Math.hypot(x - map.warcampAnchor.x, z - map.warcampAnchor.z) < 6.8) return true;
-    if (Math.hypot(x - map.villageGateAnchor.x, z - map.villageGateAnchor.z) < 6.4) return true;
-    for (const p of map.towerPlots) {
-      if (Math.hypot(x - p.x, z - p.z) < 2.25) return true;
-    }
-    for (const vp of map.villagePlots) {
-      if (Math.hypot(x - vp.x, z - vp.z) < 3.1) return true;
-    }
-    for (const c of map.cottages) {
-      if (Math.hypot(x - c.x, z - c.z) < 3.5) return true;
-    }
-    for (const pr of map.props) {
-      if (Math.hypot(x - pr.x, z - pr.z) < 1.9) return true;
-    }
-    if (map.waterPlanes) {
-      for (const wp of map.waterPlanes) {
-        if (Math.abs(x - wp.x) < wp.width * 0.5 + 1.4) {
-          return true;
-        }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform vec3 uGlowA;
+      uniform vec3 uGlowB;
+      varying vec2 vUv;
+      float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+      float n2(vec2 p) {
+        vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(h21(i), h21(i + vec2(1.0, 0.0)), f.x), mix(h21(i + vec2(0.0, 1.0)), h21(i + vec2(1.0, 1.0)), f.x), f.y);
       }
+      void main() {
+        vec2 p = vUv * vec2(11.0, 3.4);
+        float t = uTime * 0.16;
+        float w = n2(vec2(p.x * 0.7 + t, p.y * 1.3 - t)) * 0.65 + n2(vec2(p.x * 1.7 - t * 1.5, p.y * 2.6 + t)) * 0.35;
+        float veins = smoothstep(0.46, 0.8, w);
+        float cores = smoothstep(0.72, 0.92, w);
+        vec3 base = vec3(0.008, 0.012, 0.04);
+        vec3 col = mix(base, uGlowA, veins);
+        col += uGlowB * cores * (0.55 + 0.25 * sin(uTime * 1.3 + p.x));
+        float edge = smoothstep(0.0, 0.08, vUv.y) * smoothstep(1.0, 0.92, vUv.y) * smoothstep(0.0, 0.03, vUv.x) * smoothstep(1.0, 0.97, vUv.x);
+        col *= 0.55 + 0.45 * edge;
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+  kit.trackMat(mat);
+  return mat;
+}
+
+/** Build a cobble ribbon for a lane directly in hv ground space. */
+function buildRoadRibbonGeometry(lane: Lane, halfWidth: number, y: number): THREE.BufferGeometry {
+  const pts = lane.points;
+  const n = pts.length;
+  const hvs = pts.map((p) => worldToHv(p.x, p.z));
+  const positions: number[] = [];
+  const indices: number[] = [];
+  const stride = 2;
+  const rows: number[] = [];
+  for (let i = 0; i < n; i += stride) rows.push(i);
+  if (rows[rows.length - 1] !== n - 1) rows.push(n - 1);
+
+  for (let r = 0; r < rows.length; r++) {
+    const i = rows[r];
+    const prev = hvs[Math.max(0, i - 2)];
+    const next = hvs[Math.min(n - 1, i + 2)];
+    let tx = next[0] - prev[0];
+    let tz = next[1] - prev[1];
+    const len = Math.hypot(tx, tz) || 1;
+    tx /= len;
+    tz /= len;
+    const nx = -tz;
+    const nz = tx;
+    const h = hvs[i][0];
+    const v = hvs[i][1];
+    // Local hv frame: x = h, z = -v
+    positions.push(h + nx * halfWidth, y, -(v + nz * halfWidth));
+    positions.push(h - nx * halfWidth, y, -(v - nz * halfWidth));
+  }
+  for (let r = 0; r < rows.length - 1; r++) {
+    const a = r * 2;
+    const b = a + 1;
+    const c = a + 2;
+    const d = a + 3;
+    indices.push(a, b, c, c, b, d);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+export interface StaticMapView {
+  group: THREE.Group;
+  plotPads: Map<string, THREE.Group>;
+  gate: GateView;
+  warcamp: WarcampView;
+  cottageSmokes: THREE.Vector3[];
+  /**
+   * Optional ambient VFX emitters scattered by map props & architecture
+   * (e.g. braziers, lanterns, shrine crystals, chimney smoke). Kinds are
+   * resolved by sceneSync into VFXManager AmbientKinds.
+   */
+  propEmitters?: { kind: string; pos: THREE.Vector3 }[];
+  updateStatic(time: number, dt: number, gateHpFrac: number): void;
+}
+
+interface RavineRect {
+  def: RavineDef;
+  rh: number;
+  rv: number;
+  h0: number;
+  h1: number;
+  v0: number;
+  v1: number;
+}
+
+/**
+ * Builds the complete static tabletop for a map: theme-tinted terrain slab
+ * (with sunken ravines where defined), carved cobble roads, bridges, village
+ * gate, cozy cottages (variants 0–4), decorative props, tower-plot pads and
+ * the 3-tier warcamp. Also reports ambient VFX emitters for glowing props,
+ * bridges, gate lanterns and warcamp fires.
+ */
+export function buildStaticMap(kit: MeshKit, map: MapDefinition, scene: THREE.Scene): StaticMapView {
+  const group = new THREE.Group();
+  group.name = `static_map_${map.id}`;
+  scene.add(group);
+
+  /* ---------------- hv ground frame (rotated -45°) ---------------- */
+  const hvGroup = new THREE.Group();
+  hvGroup.name = 'hv_ground';
+  hvGroup.rotation.y = -Math.PI / 4;
+  group.add(hvGroup);
+
+  const b = map.hvBounds;
+  const hSize = b.maxH - b.minH;
+  const vSize = b.maxV - b.minV;
+  const hc = (b.minH + b.maxH) / 2;
+  const vc = (b.minV + b.maxV) / 2;
+
+  const theme: MapTheme = map.theme ?? 'forest';
+  const style = THEME_STYLE[theme] ?? THEME_STYLE.ravine;
+
+  /* ---------------- Cached materials ---------------- */
+  const terrainMat = kit.cel(`terrain_${theme}`, {
+    color: style.terrain,
+    rimColor: style.terrainRim,
+    rimStrength: 0.12,
+    pattern: 'stone',
+    patternScale: 0.58,
+  });
+  const terrainDeep = kit.cel(`terrainDeep_${theme}`, {
+    color: style.deep,
+    rimColor: style.deepRim,
+    rimStrength: 0.1,
+    pattern: 'stone',
+    patternScale: 0.85,
+  });
+  const ravineWall = kit.cel(`ravineWall_${theme}`, { color: style.wall, rimColor: style.wallRim, rimStrength: 0.32 });
+  const cobble = kit.cel(`cobble_${theme}`, {
+    color: style.cobble,
+    rimColor: style.cobbleRim,
+    rimStrength: 0.14,
+    pattern: 'stone',
+    patternScale: 1.15,
+  });
+  const cobbleDark = kit.cel(`cobbleDark_${theme}`, { color: style.cobbleDark, rimColor: style.cobbleDarkRim, rimStrength: 0.12 });
+  const bridgeStone = kit.cel('bridgeStone', {
+    color: '#3D445E',
+    rimColor: '#B8C8FF',
+    rimStrength: 0.22,
+    pattern: 'stone',
+    patternScale: 1.0,
+  });
+  const bridgeLight = kit.cel('bridgeLight', { color: '#596182', rimColor: '#FFE0A8', rimStrength: 0.24 });
+  const iron = kit.cel('iron', { color: '#20212C', rimColor: '#A8B4D8', rimStrength: 0.32 });
+  const rimStone = kit.cel('rimStone', { color: '#2E3345', rimColor: '#8FA8D8', rimStrength: 0.2 });
+  const slabGeo = kit.geo('terrain_slab', () => new THREE.BoxGeometry(1, 1, 1));
+  const unitBoxGeo = kit.geo('unit_box', () => new THREE.BoxGeometry(1, 1, 1));
+  const unitPlaneXZ = kit.geo('unit_plane_xz', () => new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2));
+  const octaGeo = kit.geo('unit_octa', () => new THREE.OctahedronGeometry(0.5, 0));
+  const rockChunkGeo = kit.geo('rim_rock', () => new THREE.DodecahedronGeometry(0.5, 0));
+  const patchGeo = kit.geo('theme_patch', () => new THREE.CircleGeometry(0.5, 12).rotateX(-Math.PI / 2));
+
+  const propEmitters: { kind: string; pos: THREE.Vector3 }[] = [];
+  const abyssMats: THREE.ShaderMaterial[] = [];
+  const cottageSpins: { obj: THREE.Object3D; base: number; speed: number }[] = [];
+  const cottageBells: THREE.Object3D[] = [];
+
+  /* ---------------- Ravine rectangles (hv space) ---------------- */
+  const ravineRects: RavineRect[] = [];
+  for (const rdef of map.ravines ?? []) {
+    if (!rdef || !(rdef.lengthX > 0) || !(rdef.widthZ > 0)) continue;
+    const [rh, rv] = worldToHv(rdef.x, rdef.z);
+    ravineRects.push({ def: rdef, rh, rv, h0: rh - rdef.lengthX / 2, h1: rh + rdef.lengthX / 2, v0: rv - rdef.widthZ / 2, v1: rv + rdef.widthZ / 2 });
+  }
+  const inRavine = (h: number, v: number, pad = 0): boolean => {
+    for (const rr of ravineRects) {
+      if (h > rr.h0 - pad && h < rr.h1 + pad && v > rr.v0 - pad && v < rr.v1 + pad) return true;
     }
     return false;
   };
 
-  for (let i = 0; i < 82; i++) {
-    const x = map.bounds.minX - 2 + rng() * (map.bounds.maxX - map.bounds.minX + 4);
-    const z = map.bounds.minZ - 2 + rng() * (map.bounds.maxZ - map.bounds.minZ + 4);
-    if (occupiedCheck(x, z, 1.35)) continue;
-    const roll = rng();
-    const pType =
-      roll < 0.34
-        ? 'bush'
-        : roll < 0.56
-        ? 'rock'
-        : roll < 0.72
-        ? 'tree'
-        : roll < 0.82
-        ? 'cypress_tree'
-        : roll < 0.92
-        ? 'rock_cluster'
-        : 'grave';
-    const prop = factory.createProp(pType, i);
-    prop.position.set(x, 0, z);
-    prop.rotation.y = rng() * Math.PI * 2;
-    const s = pType === 'tree' || pType === 'cypress_tree' ? 0.9 + rng() * 0.6 : 0.74 + rng() * 0.55;
-    prop.scale.setScalar(s);
-    root.add(prop);
+  /* ---------------- Deep skirt slab (chunky floating diorama edge) ---------------- */
+  hvGroup.add(sm(slabGeo, terrainDeep, hc, -1.26, -vc, hSize + 0.5, 0.62, vSize + 0.5, 0, 0, 0, false, true));
+
+  /* ---------------- Terrain slab with any number of ravines carved out ---------------- */
+  const thick = 0.96;
+  const hCuts = new Set<number>([b.minH, b.maxH]);
+  const vCuts = new Set<number>([b.minV, b.maxV]);
+  for (const rr of ravineRects) {
+    if (rr.h0 > b.minH && rr.h0 < b.maxH) hCuts.add(rr.h0);
+    if (rr.h1 > b.minH && rr.h1 < b.maxH) hCuts.add(rr.h1);
+    if (rr.v0 > b.minV && rr.v0 < b.maxV) vCuts.add(rr.v0);
+    if (rr.v1 > b.minV && rr.v1 < b.maxV) vCuts.add(rr.v1);
+  }
+  const hLines = [...hCuts].sort((p, q) => p - q);
+  const vLines = [...vCuts].sort((p, q) => p - q);
+  for (let i = 0; i < hLines.length - 1; i++) {
+    for (let j = 0; j < vLines.length - 1; j++) {
+      const h0 = hLines[i];
+      const h1 = hLines[i + 1];
+      const v0 = vLines[j];
+      const v1 = vLines[j + 1];
+      const ch = (h0 + h1) / 2;
+      const cv = (v0 + v1) / 2;
+      let carved = false;
+      for (const rr of ravineRects) {
+        if (ch > rr.h0 && ch < rr.h1 && cv > rr.v0 && cv < rr.v1) {
+          carved = true;
+          break;
+        }
+      }
+      if (!carved) hvGroup.add(sm(slabGeo, terrainMat, ch, -thick / 2, -cv, h1 - h0, thick, v1 - v0, 0, 0, 0, false, true));
+    }
   }
 
-  // Dense framing forest ring on stepped outer shelf (skips chasm river cleanly!)
-  for (let i = 0; i < 110; i++) {
-    const angle = (i / 110) * Math.PI * 2 + (rng() - 0.5) * 0.08;
-    const rx = width * 0.5 + 2.8 + rng() * 14;
-    const rz = depth * 0.5 + 2.8 + rng() * 13;
-    const x = centerX + Math.cos(angle) * rx;
-    const z = centerZ + Math.sin(angle) * rz;
-    if (river && Math.abs(x - river.x) < river.width * 0.5 + 1.8) continue;
-    const roll = rng();
-    const pType =
-      roll < 0.58 ? 'tree' : roll < 0.72 ? 'cypress_tree' : roll < 0.86 ? 'dead_tree' : 'rock_cluster';
-    const p = factory.createProp(pType, i);
-    p.position.set(x, -0.68, z);
-    p.rotation.y = rng() * Math.PI * 2;
-    p.scale.setScalar(1.15 + rng() * 1.0);
-    root.add(p);
+  /* ---------------- Every ravine: walls, glowing abyss, haze & crystals ---------------- */
+  const wallGeo = unitBoxGeo;
+  const wallH = 1.5;
+  const wallY = -wallH / 2 + 0.02;
+  const defaultCrystalGeo = octaGeo;
+  for (let ri = 0; ri < ravineRects.length; ri++) {
+    const rr = ravineRects[ri];
+    const rw = rr.h1 - rr.h0;
+    const rd = rr.v1 - rr.v0;
+    const glowCss = rr.def.glow;
+    const key = glowCss ?? `default_${ri}`;
+    // Inner chasm walls descending into the abyss
+    hvGroup.add(sm(wallGeo, ravineWall, rr.h0 + 0.12, wallY, -rr.rv, 0.26, wallH, rd, 0, 0, 0, false, false));
+    hvGroup.add(sm(wallGeo, ravineWall, rr.h1 - 0.12, wallY, -rr.rv, 0.26, wallH, rd, 0, 0, 0, false, false));
+    hvGroup.add(sm(wallGeo, ravineWall, rr.rh, wallY, -(rr.v0 + 0.12), rw, wallH, 0.26, 0, 0, 0, false, false));
+    hvGroup.add(sm(wallGeo, ravineWall, rr.rh, wallY, -(rr.v1 - 0.12), rw, wallH, 0.26, 0, 0, 0, false, false));
+    // Glowing abyss floor (default blue/violet, or custom ravine.glow colour)
+    const abyssMat = createAbyssFloorMaterial(kit, glowCss);
+    abyssMats.push(abyssMat);
+    hvGroup.add(sm(patchGeo, abyssMat, rr.rh, -1.38, -rr.rv, rw - 0.2, 1, rd - 0.2, 0, 0, 0, false, false));
+    // Additive eldritch haze hovering over the chasm floor so the river of light reads from afar
+    const hdrA = new THREE.Color(glowCss ?? '#5A7BFF');
+    const hdrB = glowCss ? new THREE.Color(glowCss).lerp(new THREE.Color('#FFFFFF'), 0.45) : new THREE.Color(PALETTE.violet);
+    const hazeGeo = unitPlaneXZ;
+    const haze = new THREE.Mesh(hazeGeo, kit.glow(`abyssHaze_${key}`, hdrA, 1.15));
+    haze.position.set(rr.rh, -0.78, -rr.rv);
+    haze.scale.set(rw * 1.03, 1, rd * 1.3);
+    haze.layers.set(1);
+    haze.renderOrder = 1;
+    hvGroup.add(haze);
+    const haze2 = new THREE.Mesh(hazeGeo, kit.glow(`abyssHazeB_${key}`, hdrB, 0.85));
+    haze2.position.set(rr.rh + rw * 0.06, -0.7, -rr.rv + rd * 0.12);
+    haze2.scale.set(rw * 0.55, 1, rd * 0.9);
+    haze2.layers.set(1);
+    haze2.renderOrder = 1;
+    hvGroup.add(haze2);
+    // Glowing crystal clusters along the chasm floor
+    const crystalA = kit.hdr(`abyssCrystalA_${key}`, glowCss ? glowCss : '#4F9CFF', 2.6);
+    const crystalB = kit.hdr(`abyssCrystalB_${key}`, glowCss ? new THREE.Color(glowCss).lerp(new THREE.Color('#FFFFFF'), 0.3) : PALETTE.violet, 2.4);
+    const crystalCount = Math.max(6, Math.min(20, Math.round(rw * 1.05)));
+    for (let i = 0; i < crystalCount; i++) {
+      const t = (i + 0.5) / crystalCount;
+      const cx = rr.h0 + 0.7 + t * (rw - 1.4);
+      const side = i % 2 === 0 ? 1 : -1;
+      const cz = -(rr.rv + side * (rd / 2 - 0.55 - (i % 3) * 0.2));
+      const ch2 = 0.55 + (i % 3) * 0.28;
+      const crystal = sm(
+        defaultCrystalGeo,
+        i % 3 === 0 ? crystalB : crystalA,
+        cx,
+        -1.4 + ch2 * 0.48,
+        cz,
+        0.34,
+        ch2,
+        0.34,
+        0.2 * side,
+        i * 0.8,
+        0.22 * side,
+        false,
+        false,
+      );
+      hvGroup.add(crystal);
+    }
   }
 
-  // 10. Drifting Low-Lying Valley Mist Planes (curls over ravine & outer forest borders)
-  const mistSpots: { x: number; y: number; z: number; sx: number; sz: number; col: number; op: number }[] = [
-    { x: minSlabX + 2, y: 0.45, z: centerZ - depth * 0.35, sx: 22, sz: 18, col: 0x566ea8, op: 0.18 },
-    { x: maxSlabX - 2, y: 0.45, z: centerZ - depth * 0.38, sx: 20, sz: 16, col: 0x6273ad, op: 0.16 },
-    { x: centerX - 6, y: 0.42, z: centerZ + depth * 0.42, sx: 26, sz: 16, col: 0x4c629c, op: 0.18 },
-    { x: centerX + 10, y: 0.42, z: centerZ - depth * 0.44, sx: 24, sz: 14, col: 0x5c69a8, op: 0.15 },
-  ];
-  if (river) {
-    const isBloodMoat = map.theme === 'cathedral';
-    const mc1 = isBloodMoat ? 0xa83254 : 0x5d9ce0;
-    const mc2 = isBloodMoat ? 0x7d1e3c : 0x4c8dd4;
-    mistSpots.push(
-      { x: river.x, y: -0.25, z: -18, sx: 14, sz: 24, col: mc1, op: isBloodMoat ? 0.24 : 0.28 },
-      { x: river.x, y: -0.25, z: 0, sx: 13, sz: 20, col: mc2, op: isBloodMoat ? 0.22 : 0.24 },
-      { x: river.x, y: -0.25, z: 18, sx: 14, sz: 24, col: mc1, op: isBloodMoat ? 0.24 : 0.28 }
-    );
-  }
-  const mistGeo = trackGeo(new THREE.PlaneGeometry(1, 1));
-  mistGeo.rotateX(-Math.PI / 2);
-  for (const ms of mistSpots) {
-    const mMat = trackMat(createMistMaterial(ms.col, ms.op));
-    fogMaterials.push(mMat);
-    const mMesh = new THREE.Mesh(mistGeo, mMat);
-    mMesh.position.set(ms.x, ms.y, ms.z);
-    mMesh.scale.set(ms.sx, 1, ms.sz);
-    mMesh.userData.skipOutline = true;
-    root.add(mMesh);
+  /* ---------------- Themed ground overlays & rim decor (below road height) ---------------- */
+  const addPatch = (mat: THREE.Material, h: number, v: number, sx: number, sz: number, ry: number, y: number): void => {
+    const margin = Math.max(sx, sz) * 0.35;
+    if (h < b.minH + margin || h > b.maxH - margin || v < b.minV + margin || v > b.maxV - margin) return;
+    if (inRavine(h, v, Math.max(sx, sz) * 0.22)) return;
+    const m = sm(patchGeo, mat, h, y, -v, sx, 1, sz, 0, ry, 0, false, true);
+    hvGroup.add(m);
+  };
+  /** Rock chunk leaning against the tabletop rim just outside the playable bounds. */
+  const addEdgeRock = (mat: THREE.Material, i: number, salt: number, size: number, outward: number, drop = 0.16): void => {
+    const side = i % 4;
+    const t = hash2(i * 0.73 + salt, salt * 1.9 + 2.1, salt) - 0.5;
+    let h = hc + t * (hSize - 1.0);
+    let v = vc + t * (vSize - 1.0);
+    const out = outward + hash2(i, salt, 9) * 0.28;
+    if (side === 0) v = b.minV - out;
+    else if (side === 1) v = b.maxV + out;
+    else if (side === 2) h = b.minH - out;
+    else h = b.maxH + out;
+    const sx = size * (0.9 + hash2(i, salt, 4) * 0.7);
+    const sy = size * (0.55 + hash2(i, salt, 5) * 0.45);
+    const sz = size * (0.8 + hash2(i, salt, 6) * 0.6);
+    const rock = sm(rockChunkGeo, mat, h, sy * 0.14 - drop, -v, sx, sy, sz, hash2(i, salt, 7) * 0.8, hash2(i, salt, 8) * 6.28, hash2(i, salt, 10) * 0.6, false, true);
+    hvGroup.add(rock);
+  };
+  if (theme === 'forest') {
+    // Mossy emerald swards & darker damp hollows beneath the pines
+    const mossA = kit.cel('themeMossA', { color: '#243429', rimColor: '#7FB090', rimStrength: 0.14 });
+    const mossB = kit.cel('themeMossB', { color: '#1C2A27', rimColor: '#6AA098', rimStrength: 0.12 });
+    const mossC = kit.cel('themeMossC', { color: '#2C3A2A', rimColor: '#9AC890', rimStrength: 0.14 });
+    for (let i = 0; i < 58; i++) {
+      const h = b.minH + 0.6 + hash2(i, 1.3, 1) * (hSize - 1.2);
+      const v = b.minV + 0.6 + hash2(i, 2.7, 2) * (vSize - 1.2);
+      const ed = Math.min(h - b.minH, b.maxH - h, v - b.minV, b.maxV - v);
+      const big = ed < 2.0 ? 1.55 : 1.0;
+      const sx = (1.1 + hash2(i, 3.1, 3) * 1.9) * big;
+      const sz = (0.8 + hash2(i, 4.4, 4) * 1.3) * big;
+      addPatch(i % 3 === 0 ? mossA : i % 3 === 1 ? mossB : mossC, h, v, sx, sz, hash2(i, 5.5, 5) * Math.PI, 0.013 + (i % 3) * 0.002);
+    }
+    const forestRockA = kit.cel('themeForestRockA', { color: '#2E3A38', rimColor: '#8FC0A8', rimStrength: 0.24 });
+    const forestRockB = kit.cel('themeForestRockB', { color: '#243428', rimColor: '#8FC8A0', rimStrength: 0.2 });
+    for (let i = 0; i < 24; i++) addEdgeRock(i % 3 === 0 ? forestRockB : forestRockA, i, 3, 0.62 + hash2(i, 11, 3) * 0.5, 0.3, 0.2);
+  } else if (theme === 'ravine') {
+    // Cold slate dust patches & frost-rimmed outcrops
+    const slateA = kit.cel('themeSlatePatch', { color: '#2A3147', rimColor: '#8FA8E0', rimStrength: 0.14 });
+    const slateB = kit.cel('themeSlatePatchB', { color: '#232A3E', rimColor: '#7A90C8', rimStrength: 0.12 });
+    for (let i = 0; i < 24; i++) {
+      const h = b.minH + 0.7 + hash2(i, 6.3, 21) * (hSize - 1.4);
+      const v = b.minV + 0.7 + hash2(i, 2.9, 22) * (vSize - 1.4);
+      addPatch(i % 2 === 0 ? slateA : slateB, h, v, 1.2 + hash2(i, 4.1, 23) * 1.6, 0.8 + hash2(i, 8.2, 24) * 1.1, hash2(i, 1.7, 25) * Math.PI, 0.013);
+    }
+    const frostRock = kit.cel('themeFrostRock', { color: '#3A4662', rimColor: '#9FC4FF', rimStrength: 0.34 });
+    const ravineRock = kit.cel('themeRavineRock', { color: '#333C56', rimColor: '#A8C0FF', rimStrength: 0.3 });
+    for (let i = 0; i < 20; i++) addEdgeRock(i % 2 === 0 ? frostRock : ravineRock, i, 5, 0.6 + hash2(i, 12, 5) * 0.5, 0.28, 0.18);
+  } else if (theme === 'crossroads') {
+    // Worn flagstone medallions & smashed paving scattered around the junction
+    const paveA = kit.cel('themePavingPatch', { color: '#353A4C', rimColor: '#A8B8E8', rimStrength: 0.14 });
+    const paveB = kit.cel('themePavingPatchB', { color: '#2B3042', rimColor: '#8898C8', rimStrength: 0.12 });
+    for (let i = 0; i < 34; i++) {
+      const h = b.minH + 0.8 + hash2(i, 3.3, 31) * (hSize - 1.6);
+      const v = b.minV + 0.8 + hash2(i, 7.9, 32) * (vSize - 1.6);
+      const sx = 1.0 + hash2(i, 5.1, 33) * 1.9;
+      addPatch(i % 2 === 0 ? paveA : paveB, h, v, sx, sx * (0.55 + hash2(i, 2.2, 34) * 0.4), hash2(i, 9.4, 35) * Math.PI, 0.013 + (i % 2) * 0.002);
+    }
+    const milestone = kit.cel('themeMilestone', { color: '#474C64', rimColor: '#C8D4FF', rimStrength: 0.3, pattern: 'stone', patternScale: 1.6 });
+    const milestoneDark = kit.cel('themeMilestoneDark', { color: '#363B50', rimColor: '#A0AEDC', rimStrength: 0.24, pattern: 'stone', patternScale: 1.6 });
+    for (let i = 0; i < 20; i++) addEdgeRock(i % 2 === 0 ? milestone : milestoneDark, i, 7, 0.56 + hash2(i, 13, 7) * 0.48, 0.28, 0.16);
+  } else if (theme === 'quarry') {
+    // Stepped quarry benches hugging the outer rim (two terraces on the v edges, corner steps on h edges)
+    const tierMat = kit.cel('themeQuarryTier', { color: '#3A3438', rimColor: '#D8A080', rimStrength: 0.2, pattern: 'stone', patternScale: 1.3 });
+    const tierDark = kit.cel('themeQuarryTierDark', { color: '#2A262B', rimColor: '#A8806A', rimStrength: 0.16, pattern: 'stone', patternScale: 1.6 });
+    for (const side of [-1, 1]) {
+      const vBase = side > 0 ? b.maxV : b.minV;
+      hvGroup.add(sm(slabGeo, tierMat, hc, -0.12, -(vBase + side * 0.36), hSize + 1.6, 0.64, 0.72, 0, 0, 0, false, true));
+      hvGroup.add(sm(slabGeo, tierDark, hc, 0.1, -(vBase + side * 0.8), hSize + 0.6, 0.64, 0.44, 0, 0, 0, false, true));
+      // broken bench blocks for a hand-hewn silhouette
+      for (let i = 0; i < 6; i++) {
+        const bh = hc + ((i + 0.5) / 6 - 0.5) * (hSize + 0.2);
+        const ext = hash2(i, side, 41) * 0.9 + 0.4;
+        hvGroup.add(sm(slabGeo, i % 2 === 0 ? tierMat : tierDark, bh, 0.42 + (i % 2) * 0.12, -(vBase + side * (1.02 + ext * 0.16)), 1.1 + ext, 0.5 + (i % 2) * 0.24, 0.5, 0, 0, 0, false, true));
+      }
+      // h-edge corner steps (only partial length, centre stays open)
+      const hBase = side > 0 ? b.maxH : b.minH;
+      for (const vs2 of [-1, 1]) {
+        const vSeg = vc + vs2 * vSize * 0.34;
+        hvGroup.add(sm(slabGeo, tierMat, hBase + side * 0.34, -0.14, -vSeg, 0.68, 0.6, vSize * 0.3, 0, 0, 0, false, true));
+        hvGroup.add(sm(slabGeo, tierDark, hBase + side * 0.72, 0.06, -vSeg, 0.42, 0.56, vSize * 0.2, 0, 0, 0, false, true));
+      }
+    }
+    // Soot / ash scorch patches below road height
+    const ashMat = kit.cel('themeAsh', { color: '#1D191D', rimColor: '#6E5A5A', rimStrength: 0.1 });
+    for (let i = 0; i < 26; i++) {
+      const h = b.minH + 0.8 + hash2(i, 4.9, 42) * (hSize - 1.6);
+      const v = b.minV + 0.8 + hash2(i, 1.6, 43) * (vSize - 1.6);
+      addPatch(ashMat, h, v, 1.3 + hash2(i, 6.1, 44) * 1.8, 1.0 + hash2(i, 3.4, 45) * 1.3, hash2(i, 7.7, 46) * Math.PI, 0.012);
+    }
+    // Ember cracks & molten seams with small glowing pools
+    const crackA = kit.hdr('themeEmberCrackA', '#FF5A1A', 2.4);
+    const crackB = kit.hdr('themeEmberCrackB', '#FFB347', 2.9);
+    for (let c = 0; c < 11; c++) {
+      const ang = hash2(c, 21.1, 51) * Math.PI * 2;
+      const rad = 0.26 + 0.28 * hash2(c, 22.3, 52);
+      let h = hc + Math.cos(ang) * rad * hSize;
+      let v = vc + Math.sin(ang) * rad * vSize;
+      let dir = hash2(c, 23.7, 53) * Math.PI * 2;
+      const segs = 4 + Math.floor(hash2(c, 24.1, 54) * 3);
+      for (let sgi = 0; sgi < segs; sgi++) {
+        dir += (hash2(c * 13 + sgi, 25.3, 55) - 0.5) * 1.25;
+        const len = 0.34 + hash2(c * 17 + sgi, 26.9, 56) * 0.44;
+        const nh = h + Math.cos(dir) * len;
+        const nv = v + Math.sin(dir) * len;
+        const mh = (h + nh) / 2;
+        const mv = (v + nv) / 2;
+        if (mh > b.minH + 0.3 && mh < b.maxH - 0.3 && mv > b.minV + 0.3 && mv < b.maxV - 0.3 && !inRavine(mh, mv, 0.4)) {
+          const hot = sgi === 1 || sgi === segs - 2;
+          const thick = Math.max(0.035, 0.13 - sgi * 0.02);
+          hvGroup.add(sm(unitBoxGeo, hot ? crackB : crackA, mh, 0.016 + (sgi % 2) * 0.002, -mv, len * 1.1, 0.018, thick, 0, Math.atan2(nv - v, nh - h), 0, false, false));
+        }
+        h = nh;
+        v = nv;
+      }
+      if (c % 3 === 0) {
+        const ph = hc + Math.cos(ang) * rad * hSize;
+        const pv = vc + Math.sin(ang) * rad * vSize;
+        if (ph > b.minH + 0.8 && ph < b.maxH - 0.8 && pv > b.minV + 0.8 && pv < b.maxV - 0.8 && !inRavine(ph, pv, 0.8)) {
+          hvGroup.add(sm(patchGeo, crackA, ph, 0.015, -pv, 0.7 + hash2(c, 27, 57) * 0.5, 1, 0.5 + hash2(c, 28, 58) * 0.4, 0, hash2(c, 29, 59) * Math.PI, 0, false, false));
+        }
+      }
+    }
+    const quarryRock = kit.cel('themeQuarryRock', { color: '#332C30', rimColor: '#D8A080', rimStrength: 0.26 });
+    for (let i = 0; i < 22; i++) addEdgeRock(i % 3 === 0 ? tierDark : quarryRock, i, 9, 0.6 + hash2(i, 14, 9) * 0.55, 0.3, 0.2);
+    // ember chunks glowing along the rim of the quarry
+    for (let i = 0; i < 8; i++) addEdgeRock(i % 2 === 0 ? crackA : crackB, i * 3 + 1, 11, 0.3 + hash2(i, 15, 11) * 0.2, 0.5, 0.02);
+  } else if (theme === 'abbey') {
+    // Flagstone courtyard spilling out from the village gate
+    const gateA = map.villageGateAnchor;
+    const fwdX = Math.sin(gateA.rotationY);
+    const fwdZ = Math.cos(gateA.rotationY);
+    const cxw = gateA.x + fwdX * 2.5;
+    const czw = gateA.z + fwdZ * 2.5;
+    const [chv, cvv] = worldToHv(cxw, czw);
+    if (!inRavine(chv, cvv, 1.6)) {
+      const cMat = kit.cel('themeCourtyard', { color: '#3A4258', rimColor: '#8FD0E0', rimStrength: 0.16, pattern: 'stone', patternScale: 1.55 });
+      const cMatDark = kit.cel('themeCourtyardDark', { color: '#2B3246', rimColor: '#7E9CC0', rimStrength: 0.14, pattern: 'stone', patternScale: 1.3 });
+      const cMatLight = kit.cel('themeCourtyardLight', { color: '#4A5470', rimColor: '#B8E0F0', rimStrength: 0.2 });
+      const courtyard = new THREE.Group();
+      courtyard.position.set(cxw, 0, czw);
+      courtyard.rotation.y = gateA.rotationY;
+      const pave = sm(slabGeo, cMat, 0, 0.02, 0, 4.7, 0.05, 3.1, 0, 0, 0, false, true);
+      courtyard.add(pave);
+      // raised stone kerb + inner dark inlay border
+      for (const s of [-1, 1]) {
+        courtyard.add(sm(slabGeo, cMatDark, s * 2.42, 0.03, 0, 0.16, 0.08, 3.32, 0, 0, 0, false, true));
+        courtyard.add(sm(slabGeo, cMatDark, 0, 0.03, s * 1.6, 4.98, 0.08, 0.16, 0, 0, 0, false, true));
+      }
+      courtyard.add(sm(slabGeo, cMatDark, 0, 0.026, 0, 3.9, 0.04, 0.12, 0, 0.0, 0, false, true));
+      courtyard.add(sm(slabGeo, cMatDark, 0, 0.027, 0, 0.12, 0.04, 2.4, 0, 0.0, 0, false, true));
+      // central octagonal medallion + sun-ring
+      courtyard.add(sm(kit.geo('courtyard_medallion', () => new THREE.CylinderGeometry(0.92, 0.92, 0.035, 8)), cMatLight, 0, 0.036, 0, 1, 1, 1, 0, 0, 0, false, true));
+      courtyard.add(sm(kit.geo('courtyard_ring', () => new THREE.TorusGeometry(0.62, 0.04, 4, 28).rotateX(Math.PI / 2)), cMatDark, 0, 0.058, 0, 1, 1, 1, 0, 0, 0, false, true));
+      courtyard.add(sm(kit.geo('courtyard_disc', () => new THREE.CylinderGeometry(0.3, 0.3, 0.03, 12)), cMatDark, 0, 0.06, 0, 1, 1, 1, 0, 0, 0, false, true));
+      // corner step slabs flanking the entrance from the gate
+      for (const s of [-1, 1]) courtyard.add(sm(slabGeo, cMatLight, s * 1.9, 0.024, -1.72, 1.3, 0.05, 0.5, 0, 0, 0, false, true));
+      group.add(courtyard);
+    }
+    // Teal rain-stains & candle-wax pools across the cloister grounds
+    const stainA = kit.cel('themeTealStain', { color: '#1C464C', rimColor: '#6FE0D8', rimStrength: 0.18 });
+    const stainB = kit.cel('themeTealStainB', { color: '#173A44', rimColor: '#58C0C8', rimStrength: 0.14 });
+    for (let i = 0; i < 30; i++) {
+      const h = b.minH + 0.7 + hash2(i, 5.7, 61) * (hSize - 1.4);
+      const v = b.minV + 0.7 + hash2(i, 2.3, 62) * (vSize - 1.4);
+      addPatch(i % 2 === 0 ? stainA : stainB, h, v, 1.1 + hash2(i, 8.8, 63) * 1.9, 0.7 + hash2(i, 3.9, 64) * 1.2, hash2(i, 6.4, 65) * Math.PI, 0.014);
+    }
+    const abbeyStone = kit.cel('themeAbbeyStone', { color: '#3B465C', rimColor: '#A8D8F0', rimStrength: 0.3, pattern: 'stone', patternScale: 1.5 });
+    const abbeyStoneDark = kit.cel('themeAbbeyStoneDark', { color: '#2C3548', rimColor: '#8FC0E0', rimStrength: 0.22, pattern: 'stone', patternScale: 1.7 });
+    for (let i = 0; i < 20; i++) addEdgeRock(i % 2 === 0 ? abbeyStone : abbeyStoneDark, i, 13, 0.58 + hash2(i, 16, 13) * 0.5, 0.28, 0.16);
   }
 
-  // 11. Floating Ambient Golden Fireflies Across the Valley
-  const flyCount = 120;
-  const flyPositions = new Float32Array(flyCount * 3);
-  const fireflyBasePos = new Float32Array(flyCount * 3);
-  for (let i = 0; i < flyCount; i++) {
-    const x = map.bounds.minX + rng() * (map.bounds.maxX - map.bounds.minX);
-    const y = 0.6 + rng() * 4.2;
-    const z = map.bounds.minZ + rng() * (map.bounds.maxZ - map.bounds.minZ);
-    flyPositions[i * 3] = x;
-    flyPositions[i * 3 + 1] = y;
-    flyPositions[i * 3 + 2] = z;
-    fireflyBasePos[i * 3] = x;
-    fireflyBasePos[i * 3 + 1] = y;
-    fireflyBasePos[i * 3 + 2] = z;
+  /* ---------------- Subtle decorative border stones around the tabletop rim ---------------- */
+  for (let i = 0; i < 22; i++) {
+    const side = i % 4;
+    const t = ((Math.floor(i / 4) + 0.5) / 6) * 2 - 1;
+    let hh = hc + t * (hSize / 2 - 0.6);
+    let vv = b.minV - 0.06;
+    const sz = 0.34 + ((i * 7) % 5) * 0.045;
+    if (side === 0) {
+      hh = hc + t * (hSize / 2 - 0.6);
+      vv = b.minV - 0.05;
+    } else if (side === 1) {
+      hh = hc + t * (hSize / 2 - 0.6);
+      vv = b.maxV + 0.05;
+    } else if (side === 2) {
+      hh = b.minH - 0.05;
+      vv = vc + t * (vSize / 2 - 0.6);
+    } else {
+      hh = b.maxH + 0.05;
+      vv = vc + t * (vSize / 2 - 0.6);
+    }
+    hvGroup.add(sm(rockChunkGeo, rimStone, hh, -0.02, -vv, sz * 1.3, sz * 0.5, sz, 0.2, i, 0.1, false, true));
   }
-  const flyGeo = trackGeo(new THREE.BufferGeometry());
-  flyGeo.setAttribute('position', new THREE.BufferAttribute(flyPositions, 3));
-  const ambientParticleColor =
-    map.theme === 'ravine'
-      ? 0x7cc8ff
-      : map.theme === 'crossroads'
-      ? 0xd6b0ff
-      : map.theme === 'cathedral'
-      ? 0xff705c
-      : PALETTE.fireflyGold;
-  const flyMat = trackMat(
-    new THREE.PointsMaterial({
-      color: new THREE.Color(ambientParticleColor).multiplyScalar(2.35),
-      size: 0.34,
-      transparent: true,
-      opacity: 0.85,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      toneMapped: false,
-    })
-  );
-  const fireflyPoints = new THREE.Points(flyGeo, flyMat);
-  fireflyPoints.userData.skipOutline = true;
-  root.add(fireflyPoints);
 
-  // 12. Rising Orange Ash Embers Near the Warcamp Bonfire
-  const emberCount = 65;
-  const emberPositions = new Float32Array(emberCount * 3);
-  const emberBasePos = new Float32Array(emberCount * 3);
-  for (let i = 0; i < emberCount; i++) {
-    const ang = rng() * Math.PI * 2;
-    const rad = rng() * 5.8;
-    const x = map.warcampAnchor.x + Math.cos(ang) * rad;
-    const y = 0.4 + rng() * 5.5;
-    const z = map.warcampAnchor.z + Math.sin(ang) * rad;
-    emberPositions[i * 3] = x;
-    emberPositions[i * 3 + 1] = y;
-    emberPositions[i * 3 + 2] = z;
-    emberBasePos[i * 3] = x;
-    emberBasePos[i * 3 + 1] = y;
-    emberBasePos[i * 3 + 2] = z;
+  /* ---------------- Cobble roads ---------------- */
+  const lanes = getMapLanes(map);
+  lanes.forEach((lane, idx) => {
+    const y = 0.032 + idx * 0.008;
+    const curbGeo = buildRoadRibbonGeometry(lane, lane.width / 2 + 0.14, y - 0.014);
+    kit.trackGeo(curbGeo);
+    const curb = new THREE.Mesh(curbGeo, cobbleDark);
+    curb.receiveShadow = true;
+    curb.castShadow = false;
+    hvGroup.add(curb);
+
+    const roadGeo = buildRoadRibbonGeometry(lane, lane.width / 2, y);
+    kit.trackGeo(roadGeo);
+    const road = new THREE.Mesh(roadGeo, cobble);
+    road.receiveShadow = true;
+    road.castShadow = false;
+    hvGroup.add(road);
+
+    // Roadside rune stones framing the path (subtle crimson glow)
+    const rune = kit.hdr('roadRune', PALETTE.crimson, 1.7);
+    for (const s of [0.16, 0.5, 0.84]) {
+      const i = Math.min(lane.points.length - 2, Math.floor(s * (lane.points.length - 1)));
+      const p = lane.points[i];
+      const q = lane.points[i + 1];
+      const dx = q.x - p.x;
+      const dz = q.z - p.z;
+      const len = Math.hypot(dx, dz) || 1;
+      const nx = -dz / len;
+      const nz = dx / len;
+      for (const side of [-1, 1]) {
+        const wx = p.x + nx * side * (lane.width / 2 + 0.42);
+        const wz = p.z + nz * side * (lane.width / 2 + 0.42);
+        const [ph, pv] = worldToHv(wx, wz);
+        if (inRavine(ph, pv, 0.15)) continue;
+        hvGroup.add(sm(kit.geo('road_rune_stone', () => new THREE.ConeGeometry(0.5, 1, 4)), rimStone, ph, 0.11, -pv, 0.16, 0.26, 0.16, 0, 0.4, 0.1, true, true));
+        hvGroup.add(sm(octaGeo, rune, ph, 0.27, -pv, 0.08, 0.12, 0.08, 0, 0.4, 0, false, false));
+      }
+    }
+  });
+
+  /* ---------------- Bridges spanning ravines (0–3+) ---------------- */
+  for (const br of map.bridges ?? []) {
+    if (!br || !(br.sizeX > 0) || !(br.sizeZ > 0)) continue;
+    const [bh, bv] = worldToHv(br.x, br.z);
+    const deckTop = 0.016;
+    const deck = sm(slabGeo, bridgeStone, bh, deckTop - 0.2, -bv, br.sizeX, 0.4, br.sizeZ, 0, 0, 0, true, true);
+    hvGroup.add(deck);
+    // Stone lantern-warm trim keystones along the deck edges
+    const lanternMat = kit.hdr('bridgeLantern', PALETTE.villageWarm, HDR.village);
+    // Side parapets with posts & glowing lantern caps
+    const parapetZ = br.sizeZ / 2 - 0.22;
+    for (const side of [-1, 1]) {
+      hvGroup.add(sm(slabGeo, bridgeLight, bh, 0.32, -(bv + side * parapetZ), br.sizeX, 0.56, 0.26));
+      hvGroup.add(sm(slabGeo, bridgeStone, bh, 0.63, -(bv + side * parapetZ), br.sizeX + 0.12, 0.1, 0.36));
+      const postCount = 4;
+      for (let i = 0; i < postCount; i++) {
+        const px = bh - br.sizeX / 2 + 0.28 + (i / (postCount - 1)) * (br.sizeX - 0.56);
+        const pz = -(bv + side * parapetZ);
+        hvGroup.add(sm(slabGeo, bridgeStone, px, 0.46, pz, 0.44, 0.94, 0.44));
+        hvGroup.add(sm(slabGeo, bridgeLight, px, 0.98, pz, 0.54, 0.12, 0.54));
+        if (i === 0 || i === postCount - 1) {
+          // warm lantern cube on the bridge corners
+          hvGroup.add(sm(octaGeo, lanternMat, px, 1.22, pz, 0.24, 0.34, 0.24, 0, 0, 0, false, false));
+          hvGroup.add(sm(slabGeo, iron, px, 1.05, pz, 0.07, 0.3, 0.07));
+          const [wx, wz] = hvToWorld(px, -pz);
+          propEmitters.push({ kind: 'lantern', pos: new THREE.Vector3(wx, 1.25, wz) });
+        }
+      }
+    }
+    // Massive piers diving into the ravine
+    for (const px of [bh - br.sizeX * 0.24, bh + br.sizeX * 0.24]) {
+      hvGroup.add(sm(slabGeo, bridgeStone, px, -1.15, -bv, 1.15, 2.3, br.sizeZ * 0.82));
+      hvGroup.add(sm(slabGeo, bridgeLight, px, -0.06, -bv, 1.4, 0.24, br.sizeZ * 0.88));
+    }
+    // Glow spill from bridge lanterns
+    const glowMat = kit.glow('bridgeGlow', PALETTE.villageWarm, 0.55);
+    for (const side of [-1, 1]) {
+      const glow = new THREE.Mesh(unitPlaneXZ, glowMat);
+      glow.position.set(bh, 0.07, -(bv + side * (br.sizeZ / 2 - 1.1)));
+      glow.scale.set(4.0, 1, 2.4);
+      glow.layers.set(1);
+      glow.renderOrder = 2;
+      hvGroup.add(glow);
+    }
   }
-  const emberGeo = trackGeo(new THREE.BufferGeometry());
-  emberGeo.setAttribute('position', new THREE.BufferAttribute(emberPositions, 3));
-  const emberMat = trackMat(
-    new THREE.PointsMaterial({
-      color: new THREE.Color(PALETTE.ashEmber).multiplyScalar(2.8),
-      size: 0.28,
-      transparent: true,
-      opacity: 0.9,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      toneMapped: false,
-    })
-  );
-  const emberPoints = new THREE.Points(emberGeo, emberMat);
-  emberPoints.userData.skipOutline = true;
-  root.add(emberPoints);
+
+  /* ---------------- Village Gate ---------------- */
+  const gate = buildVillageGate(kit);
+  gate.group.position.set(map.villageGateAnchor.x, 0, map.villageGateAnchor.z);
+  gate.group.rotation.y = map.villageGateAnchor.rotationY;
+  group.add(gate.group);
+  // gate lantern emitters (two wrought-iron lanterns flanking the arch)
+  for (const side of [-1, 1]) {
+    propEmitters.push({ kind: 'lantern', pos: localToWorld(side * 1.45, 1.97, 1.12, map.villageGateAnchor.x, map.villageGateAnchor.z, map.villageGateAnchor.rotationY) });
+  }
+
+  /* ---------------- Warcamp (tier 1 visible initially) ---------------- */
+  const warcamp = buildWarcamp(kit);
+  warcamp.group.position.set(map.warcampAnchor.x, 0, map.warcampAnchor.z);
+  warcamp.group.rotation.y = map.warcampAnchor.rotationY;
+  warcamp.tiers[1].visible = false;
+  warcamp.tiers[2].visible = false;
+  group.add(warcamp.group);
+  for (const em of warcamp.emitters) {
+    const kind = em.kind === 'fire' ? 'campfire' : em.kind === 'forge' ? 'forge' : em.kind === 'chariot' ? 'embers' : 'brazier';
+    propEmitters.push({ kind, pos: localToWorld(em.local.x, em.local.y, em.local.z, map.warcampAnchor.x, map.warcampAnchor.z, map.warcampAnchor.rotationY) });
+  }
+
+  /* ---------------- Cozy decorative cottages (variants 0–4) ---------------- */
+  const cottageSmokes: THREE.Vector3[] = [];
+  for (const c of map.cottages) {
+    const view = buildCottage(kit, c.variant ?? 0);
+    view.group.position.set(c.x, 0, c.z);
+    view.group.rotation.y = c.rotationY;
+    view.group.scale.setScalar(c.scale ?? 1);
+    group.add(view.group);
+    view.group.updateMatrixWorld(true);
+    const wp = view.smokeLocal.clone().applyMatrix4(view.group.matrixWorld);
+    cottageSmokes.push(wp);
+    const spin = view.group.userData.spin as { obj?: unknown; speed?: number } | undefined;
+    if (spin && spin.obj instanceof THREE.Object3D) {
+      cottageSpins.push({ obj: spin.obj, base: spin.obj.rotation.z, speed: spin.speed ?? 0.5 });
+    }
+    const bell = view.group.userData.bell;
+    if (bell instanceof THREE.Object3D) cottageBells.push(bell);
+  }
+
+  /* ---------------- Fixed tower-plot pads ---------------- */
+  const plotPads = new Map<string, THREE.Group>();
+  for (const plot of map.towerPlots) {
+    const pad = buildPlotPad(kit);
+    pad.position.set(plot.x, 0, plot.z);
+    group.add(pad);
+    plotPads.set(plot.id, pad);
+  }
+
+  /* ---------------- Props (+ their glow / smoke emitters) ---------------- */
+  for (const def of map.props) {
+    const prop = buildProp(kit, def);
+    prop.position.set(def.x, 0, def.z);
+    group.add(prop);
+    const localEmitters = prop.userData.emitters as { kind: string; pos: THREE.Vector3 }[] | undefined;
+    if (localEmitters && localEmitters.length > 0) {
+      prop.updateMatrixWorld(true);
+      for (const em of localEmitters) {
+        propEmitters.push({ kind: em.kind, pos: em.pos.clone().applyMatrix4(prop.matrixWorld) });
+      }
+    }
+  }
 
   return {
-    root,
-    plotMeshes,
-    plotHitboxes,
-    villageHitboxes,
-    warcampHitbox,
-    warcampRefs,
-    gateRefs,
-    villageContainers,
-    waterMaterials,
-    fogMaterials,
-    flickerLights,
-    lanternGlows,
-    chimneySources,
-    fireflyPoints,
-    fireflyBasePos,
-    emberPoints,
-    emberBasePos,
-    dispose: () => {
-      root.parent?.remove(root);
-      for (const g of ownedGeos) g.dispose();
-      for (const m of ownedMats) m.dispose();
+    group,
+    plotPads,
+    gate,
+    warcamp,
+    cottageSmokes,
+    propEmitters,
+    updateStatic(time: number, dt: number, gateHpFrac: number): void {
+      gate.tick(time, dt, gateHpFrac);
+      warcamp.tick(time, dt);
+      for (const m of abyssMats) m.uniforms.uTime.value = time;
+      for (const sp of cottageSpins) sp.obj.rotation.z = sp.base + time * sp.speed;
+      for (let i = 0; i < cottageBells.length; i++) cottageBells[i].rotation.z = Math.sin(time * 2.1 + i * 1.3) * 0.42;
     },
   };
-}
-
-/**
- * Grand gothic arched stone viaduct bridge with carved arch underside, deep water piers,
- * crenellated stone parapets, and 4 corner bridge-lantern pillars.
- */
-function buildViaductBridge(
-  br: BridgeDef,
-  factory: MeshFactory,
-  trackGeo: <T extends THREE.BufferGeometry>(g: T) => T
-): THREE.Group {
-  const g = new THREE.Group();
-  g.position.set(br.x, 0, br.z);
-  g.rotation.y = br.rotationY;
-
-  const halfL = br.length * 0.5;
-  const halfW = br.width * 0.5;
-
-  // Curved stone arch fascia extruding across the chasm deck!
-  const archShape = new THREE.Shape();
-  archShape.moveTo(-halfL, 0.04);
-  archShape.lineTo(halfL, 0.04);
-  archShape.lineTo(halfL, -1.65);
-  archShape.lineTo(halfL - 1.2, -1.65);
-  // Real elliptical semicircular arch opening above water
-  const archSteps = 16;
-  for (let i = 0; i <= archSteps; i++) {
-    const t = i / archSteps;
-    const ang = t * Math.PI;
-    const ax = Math.cos(ang) * (halfL - 1.2);
-    const ay = -1.65 + Math.sin(ang) * 1.28;
-    archShape.lineTo(ax, ay);
-  }
-  archShape.lineTo(-halfL, -1.65);
-  archShape.closePath();
-
-  const extrudeGeo = trackGeo(
-    new THREE.ExtrudeGeometry(archShape, {
-      depth: br.width,
-      bevelEnabled: false,
-      curveSegments: 12,
-    })
-  );
-  extrudeGeo.translate(0, 0, -halfW);
-  const archBody = new THREE.Mesh(extrudeGeo, factory.mats.stoneWall);
-  archBody.castShadow = true;
-  archBody.receiveShadow = true;
-  g.add(archBody);
-
-  // Smooth top stone deck slab
-  const deck = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(br.length + 0.3, 0.14, br.width + 0.16)),
-    factory.mats.stoneLight
-  );
-  deck.position.y = -0.02;
-  deck.receiveShadow = true;
-  g.add(deck);
-
-  // Stone abutment piers plunging deep beneath the river surface
-  [-halfL + 0.55, halfL - 0.55].forEach((px) => {
-    const pier = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(1.5, 2.2, br.width + 0.65)),
-      factory.mats.obsidianLight
-    );
-    pier.position.set(px, -0.95, 0);
-    g.add(pier);
-  });
-
-  // Crenellated stone parapets with merlons on both bridge sides
-  [-halfW, halfW].forEach((rz) => {
-    const rail = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(br.length, 0.56, 0.36)),
-      factory.mats.obsidianLight
-    );
-    rail.position.set(0, 0.3, rz);
-    rail.castShadow = true;
-    rail.receiveShadow = true;
-    g.add(rail);
-
-    const merlonCount = 5;
-    for (let m = 0; m < merlonCount; m++) {
-      const mx = -halfL + 1.5 + (m / (merlonCount - 1)) * (br.length - 3.0);
-      const merlon = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.68, 0.38, 0.42)),
-        factory.mats.stoneLight
-      );
-      merlon.position.set(mx, 0.72, rz);
-      merlon.castShadow = true;
-      g.add(merlon);
-    }
-
-    // Corner lantern pillars framing both viaduct entries
-    [-halfL + 0.32, halfL - 0.32].forEach((px) => {
-      const pillar = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.66, 1.65, 0.66)),
-        factory.mats.stoneWall
-      );
-      pillar.position.set(px, 0.85, rz);
-      pillar.castShadow = true;
-      g.add(pillar);
-      const cap = new THREE.Mesh(
-        trackGeo(new THREE.ConeGeometry(0.54, 0.45, 4)),
-        factory.mats.slateRoof
-      );
-      cap.position.set(px, 1.88, rz);
-      cap.rotation.y = Math.PI / 4;
-      g.add(cap);
-      const lamp = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.28, 0.34, 0.28)),
-        factory.mats.lanternGlow
-      );
-      lamp.position.set(px, 1.48, rz);
-      lamp.userData.skipOutline = true;
-      g.add(lamp);
-    });
-  });
-
-  return g;
-}
-
-function buildRibbonGeometry(
-  samples: { x: number; z: number; tx: number; tz: number }[],
-  width: number,
-  y: number
-): THREE.BufferGeometry {
-  const half = width * 0.5;
-  const positions: number[] = [];
-  const uvs: number[] = [];
-  const indices: number[] = [];
-
-  for (let i = 0; i < samples.length; i++) {
-    const s = samples[i];
-    const px = -s.tz;
-    const pz = s.tx;
-    positions.push(s.x + px * half, y, s.z + pz * half);
-    positions.push(s.x - px * half, y, s.z - pz * half);
-    const v = i / Math.max(1, samples.length - 1);
-    uvs.push(0, v);
-    uvs.push(1, v);
-
-    if (i < samples.length - 1) {
-      const a = i * 2;
-      const b = a + 1;
-      const c = a + 2;
-      const d = a + 3;
-      indices.push(a, c, b, b, c, d);
-    }
-  }
-
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geo.setIndex(indices);
-  geo.computeVertexNormals();
-  return geo;
 }

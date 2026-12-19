@@ -1,1709 +1,2906 @@
 import * as THREE from 'three';
-import { HDR, PALETTE } from '../data/palette';
-import type { GroundZoneEntity, SpellId, TowerEntity } from '../types';
-import type { RenderEngine } from './engine';
-import type { MeshFactory } from './meshFactory';
+import { Engine } from './engine';
+import { PALETTE } from '../data/palette';
+import { TOWERS, getTowerLevelDef } from '../data/balance';
+import type {
+  EnemyState,
+  EventPopupStyle,
+  GroundZoneState,
+  ProjectileState,
+  TowerBranch,
+  TowerState,
+  WeatherKind,
+} from '../types';
 import {
+  createBeamMaterial,
+  createBeamStrandGeometry,
   createCrimsonSlashMaterial,
+  createFlameConeGeometry,
+  createFlameConeMaterial,
   createGroundMistMaterial,
-  createPrismHelixMaterial,
-  createPrismLaserMaterial,
-  createRadialGlowMaterial,
+  createLightningMaterial,
+  createLightningRibbonGeometry,
+  createMoonSigilMaterial,
+  createNovaRingMaterial,
+  createShieldBubbleMaterial,
+  createSlashGeometry,
+  createWeatherPointsMaterial,
 } from './shaders/vfxShaders';
 
+/* ------------------------------------------------------------------ */
+/* Particles — one pooled InstancedMesh of tiny octahedra              */
+/* ------------------------------------------------------------------ */
+
 interface Particle {
-  mesh: THREE.Mesh;
+  x: number;
+  y: number;
+  z: number;
   vx: number;
   vy: number;
   vz: number;
   life: number;
   maxLife: number;
+  size: number;
   gravity: number;
-  scale0: number;
+  drag: number;
+  spin: number;
+  rot: number;
+  color: THREE.Color;
 }
 
-interface ExpandingRing {
-  mesh: THREE.Mesh;
+const MAX_PARTICLES = 900;
+
+interface BurstOptions {
+  count: number;
+  colors: THREE.Color[];
+  speedMin: number;
+  speedMax: number;
+  sizeMin: number;
+  sizeMax: number;
+  lifeMin: number;
+  lifeMax: number;
+  gravity?: number;
+  drag?: number;
+  upBias?: number;
+  spread?: number;
+  radius?: number;
+}
+
+export type AmbientKind =
+  | 'chimney'
+  | 'forge'
+  | 'brazier'
+  | 'campfire'
+  | 'mistVent'
+  | 'torch'
+  | 'lantern'
+  | 'crystal'
+  | 'holy'
+  | 'embers';
+
+export interface AmbientEmitter {
+  key: string;
+  kind: AmbientKind;
+  x: number;
+  y: number;
+  z: number;
+}
+
+const AMBIENT_INTERVAL: Record<AmbientKind, number> = {
+  chimney: 0.36,
+  forge: 0.24,
+  brazier: 0.2,
+  campfire: 0.11,
+  mistVent: 0.15,
+  torch: 0.085,
+  lantern: 0.26,
+  crystal: 0.3,
+  holy: 0.2,
+  embers: 0.14,
+};
+
+/* ------------------------------------------------------------------ */
+/* Pool sizes                                                          */
+/* ------------------------------------------------------------------ */
+
+const BEAM_STRANDS = 48;
+const ARC_COUNT = 18;
+const ARC_SEGMENTS = 14;
+const FLAME_POOL = 12;
+const NOVA_POOL = 4;
+const SIGIL_POOL = 2;
+const FLASH_POOL = 22;
+const BUBBLE_POOL = 4;
+const WEATHER_MAX = 140;
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+function col(r: number, g: number, b: number): THREE.Color {
+  return new THREE.Color(r, g, b);
+}
+
+const C_INK = col(0.045, 0.035, 0.065);
+const C_CRIMSON = col(3.0, 0.12, 0.32);
+const C_CRIMSON_DEEP = col(1.15, 0.05, 0.14);
+const C_CRIMSON_HOT = col(4.0, 1.5, 1.8);
+const C_VIOLET = col(1.4, 0.35, 3.1);
+const C_VIOLET_DEEP = col(0.35, 0.12, 0.65);
+const C_ORANGE = col(3.4, 0.95, 0.08);
+const C_EMBER = col(2.4, 0.55, 0.06);
+const C_GOLD = col(2.7, 2.0, 0.7);
+const C_WHITE = col(4.0, 3.7, 3.5);
+const C_SILVER = col(0.78, 0.88, 1.0);
+const C_SMOKE = col(0.44, 0.45, 0.55);
+const C_DUST = col(0.34, 0.31, 0.36);
+const C_WOOD = col(0.36, 0.23, 0.14);
+const C_HOLY = col(3.2, 2.8, 1.4);
+const C_SCARLET = col(3.6, 1.25, 0.25);
+const C_TAR = col(1.2, 0.35, 2.8);
+const C_AMBER_SPARK = col(3.0, 1.7, 0.55);
+const C_WHITE_HOT = col(5.2, 4.6, 4.2);
+const C_CRIMSON_WHITE = col(4.8, 3.2, 3.4);
+const C_FLAME_GOLD = col(4.2, 2.3, 0.55);
+const C_GOLD_LIGHT = col(3.8, 3.1, 1.5);
+const C_LANTERN = col(2.9, 1.65, 0.55);
+const C_CRYSTAL = col(1.0, 1.9, 3.4);
+const C_CRYSTAL_B = col(1.7, 0.9, 3.5);
+const C_LEATHER = col(1.25, 0.7, 0.38);
+const C_ELECTRIC = col(1.75, 1.2, 3.9);
+const C_VIOLET_MIST = col(0.75, 0.55, 1.2);
+const C_GREY_HOT = col(1.9, 1.75, 2.2);
+
+/* 0..1 base hues that are scaled by shader intensity uniforms */
+const BEAM_CRIMSON = col(1.0, 0.1, 0.22);
+const CRIMSON_CORE = col(1.0, 0.86, 0.78);
+const ECLIPSE_BODY = col(1.0, 0.46, 0.1);
+const ECLIPSE_CORE = col(1.0, 0.94, 0.78);
+const PRISM_COLORS = [col(1.0, 0.16, 0.46), col(0.6, 0.3, 1.0), col(0.2, 0.82, 1.0)];
+const PRISM_CORE = col(1.0, 0.96, 1.0);
+const WHITE_CORE = col(1.0, 0.97, 0.92);
+const ARC_TEMPEST = col(0.78, 0.58, 1.0);
+const ARC_TEMPEST_CORE = col(1.0, 0.95, 1.0);
+const ARC_GORE = col(1.0, 0.16, 0.28);
+const ARC_GORE_CORE = col(1.0, 0.9, 0.86);
+const ARC_HOLY = col(1.0, 0.88, 0.55);
+const ARC_GOLD = col(1.0, 0.62, 0.3);
+const FLAME_BODY = col(1.0, 0.3, 0.1);
+const FLAME_HOT = col(1.0, 0.8, 0.42);
+const FLAME_WILD_BODY = col(1.0, 0.18, 0.07);
+const FLAME_WILD_HOT = col(1.0, 0.92, 0.6);
+const ASH_BODY = col(0.36, 0.25, 0.5);
+const ASH_HOT = col(0.8, 0.72, 1.0);
+
+const FIRE_COLORS = [C_ORANGE, C_EMBER, C_CRIMSON_HOT, C_FLAME_GOLD];
+const WILD_FIRE_COLORS = [C_FLAME_GOLD, C_WHITE_HOT, C_ORANGE, C_CRIMSON_HOT];
+const ASH_COLORS = [C_SMOKE, C_VIOLET_MIST, C_GREY_HOT, C_EMBER];
+
+const UNIT_Z = new THREE.Vector3(0, 0, 1);
+const UP = new THREE.Vector3(0, 1, 0);
+
+function rand(a: number, b: number): number {
+  return a + Math.random() * (b - a);
+}
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function smooth01(a: number, b: number, x: number): number {
+  const t = clamp01((x - a) / (b - a));
+  return t * t * (3 - 2 * t);
+}
+
+function hashString(s: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function hashJitter(i: number, seed: number): number {
+  const v = Math.sin(i * 12.9898 + seed * 78.233) * 43758.5453;
+  return v - Math.floor(v);
+}
+
+/** Positive modulo in [0, span). */
+function wrapRange(v: number, span: number): number {
+  const m = v % span;
+  return m < 0 ? m + span : m;
+}
+
+/* ------------------------------------------------------------------ */
+/* Weather                                                             */
+/* ------------------------------------------------------------------ */
+
+interface WeatherSpec {
+  count: number;
+  mode: number;
+  sizeMin: number;
+  sizeMax: number;
+  alphaMin: number;
+  alphaMax: number;
+  colorA: [number, number, number];
+  colorB: [number, number, number];
+  yMin: number;
+  yMax: number;
+}
+
+const WEATHER_SPEC: Record<WeatherKind, WeatherSpec> = {
+  fireflies: {
+    count: 72,
+    mode: 0,
+    sizeMin: 0.15,
+    sizeMax: 0.27,
+    alphaMin: 0.75,
+    alphaMax: 1.0,
+    colorA: [2.4, 3.0, 0.85],
+    colorB: [1.5, 2.5, 1.25],
+    yMin: 0.35,
+    yMax: 2.7,
+  },
+  embers: {
+    count: 96,
+    mode: 1,
+    sizeMin: 0.06,
+    sizeMax: 0.13,
+    alphaMin: 0.7,
+    alphaMax: 1.0,
+    colorA: [3.8, 1.05, 0.14],
+    colorB: [3.3, 0.42, 0.07],
+    yMin: 0.05,
+    yMax: 5.6,
+  },
+  leaves: {
+    count: 84,
+    mode: 2,
+    sizeMin: 0.2,
+    sizeMax: 0.36,
+    alphaMin: 0.85,
+    alphaMax: 0.95,
+    colorA: [0.62, 0.13, 0.12],
+    colorB: [0.3, 0.33, 0.48],
+    yMin: 0.05,
+    yMax: 6.2,
+  },
+  snow: {
+    count: 130,
+    mode: 3,
+    sizeMin: 0.09,
+    sizeMax: 0.18,
+    alphaMin: 0.68,
+    alphaMax: 0.95,
+    colorA: [1.2, 1.3, 1.55],
+    colorB: [0.88, 1.0, 1.32],
+    yMin: 0.05,
+    yMax: 6.6,
+  },
+  ash: {
+    count: 100,
+    mode: 4,
+    sizeMin: 0.09,
+    sizeMax: 0.2,
+    alphaMin: 0.6,
+    alphaMax: 0.9,
+    colorA: [0.5, 0.47, 0.56],
+    colorB: [0.32, 0.3, 0.38],
+    yMin: 0.05,
+    yMax: 6.0,
+  },
+  mist: {
+    count: 64,
+    mode: 5,
+    sizeMin: 0.9,
+    sizeMax: 1.6,
+    alphaMin: 0.1,
+    alphaMax: 0.2,
+    colorA: [0.46, 0.44, 0.62],
+    colorB: [0.33, 0.32, 0.5],
+    yMin: 0.3,
+    yMax: 2.0,
+  },
+};
+
+/* ------------------------------------------------------------------ */
+/* Pooled view records                                                 */
+/* ------------------------------------------------------------------ */
+
+interface PopupView {
+  el: HTMLDivElement;
+  x: number;
+  y: number;
+  z: number;
+  age: number;
   life: number;
-  maxLife: number;
-  maxScale: number;
-}
-
-interface SlashVfx {
-  mesh: THREE.Mesh;
-  mat: THREE.ShaderMaterial;
-  life: number;
-  maxLife: number;
-}
-
-interface InkSlashVfx {
-  mesh: THREE.Mesh;
-  mat: THREE.MeshBasicMaterial;
-  life: number;
-  maxLife: number;
-}
-
-interface BeamVfx {
-  mesh: THREE.Mesh;
-  life: number;
-  maxLife: number;
-}
-
-interface LightningSegment {
-  mesh: THREE.Mesh;
-  mat: THREE.MeshBasicMaterial;
-  life: number;
-  maxLife: number;
-}
-
-interface BoneSpikeVfx {
-  group: THREE.Group;
-  life: number;
-  maxLife: number;
-  targetScale: number;
-  disposeOnEnd: boolean;
-}
-
-interface MeteorVfx {
-  group: THREE.Group;
-  start: THREE.Vector3;
-  end: THREE.Vector3;
-  life: number;
-  maxLife: number;
-  impactRadius: number;
-  trailAccum: number;
-}
-
-interface VerdictNovaVfx {
-  group: THREE.Group;
-  pillarInner: THREE.Mesh;
-  pillarOuter: THREE.Mesh;
-  spikes: THREE.Group;
-  life: number;
-  maxLife: number;
-  materials: THREE.Material[];
-}
-
-interface BloodDecal {
-  mesh: THREE.Mesh;
-  mat: THREE.MeshBasicMaterial;
-  life: number;
-  maxLife: number;
-}
-
-interface PrismBeamVisual {
-  group: THREE.Group;
-  coreMesh: THREE.Mesh;
-  helixMesh: THREE.Mesh;
-  sourceGlow: THREE.Mesh;
-  impactGlow: THREE.Mesh;
-  impactRing: THREE.Mesh;
-  focusRing: THREE.Mesh;
-  coreMat: THREE.ShaderMaterial;
-  helixMat: THREE.ShaderMaterial;
-  sourceGlowMat: THREE.ShaderMaterial;
-  impactGlowMat: THREE.ShaderMaterial;
-  impactRingMat: THREE.MeshBasicMaterial;
-  focusRingMat: THREE.MeshBasicMaterial;
-  sparkTimer: number;
-  lightTimer: number;
-}
-
-interface ConstructionPillarVfx {
-  mesh: THREE.Mesh;
-  mat: THREE.MeshBasicMaterial;
-  life: number;
-  maxLife: number;
-}
-
-interface TransientLight {
-  light: THREE.PointLight;
-  life: number;
-  maxLife: number;
-  peakIntensity: number;
+  driftX: number;
   active: boolean;
 }
 
-interface MistPuff {
-  mesh: THREE.Mesh;
-  baseX: number;
-  baseZ: number;
-  baseY: number;
-  phase: number;
-  driftRadius: number;
+interface OrbView {
+  el: HTMLDivElement;
+  x: number;
+  y: number;
+  z: number;
+  age: number;
+  life: number;
+  arc: number;
+  active: boolean;
 }
 
-interface ZoneEntry {
+interface ProjectileView {
+  kind: ProjectileState['kind'];
+  poolKey: string;
   group: THREE.Group;
+  wings?: [THREE.Mesh, THREE.Mesh];
+  trailAcc: number;
+  lastX: number;
+  lastY: number;
+  lastZ: number;
+  spin: number;
+}
+
+interface SlashView {
   mesh: THREE.Mesh;
   mat: THREE.ShaderMaterial;
-  mesh2?: THREE.Mesh;
-  mat2?: THREE.ShaderMaterial;
-  eclipseGroup?: THREE.Group;
-  eclipseMats?: THREE.Material[];
-  puffs?: MistPuff[];
-  moteTimer: number;
-  kind: GroundZoneEntity['kind'];
-}
-
-interface FloatingText {
-  el: HTMLElement;
-  worldPos: THREE.Vector3;
-  vy: number;
+  age: number;
   life: number;
-  maxLife: number;
+  active: boolean;
 }
 
-const MAX_BLOOD_DECALS = 28;
-const _vA = new THREE.Vector3();
-const _vB = new THREE.Vector3();
-const _vMid = new THREE.Vector3();
+interface RingView {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  age: number;
+  life: number;
+  fromRadius: number;
+  toRadius: number;
+  active: boolean;
+}
+
+interface ZoneView {
+  mesh: THREE.Mesh;
+  mat: THREE.ShaderMaterial;
+  kind: GroundZoneState['kind'];
+}
+
+interface BeamStrand {
+  mesh: THREE.Mesh;
+  mat: THREE.ShaderMaterial;
+  active: boolean;
+}
+
+interface ArcView {
+  mesh: THREE.Mesh;
+  mat: THREE.ShaderMaterial;
+  posAttr: THREE.BufferAttribute;
+  positions: Float32Array;
+  active: boolean;
+  age: number;
+  life: number;
+  ax: number;
+  ay: number;
+  az: number;
+  bx: number;
+  by: number;
+  bz: number;
+  width: number;
+  jag: number;
+  seed: number;
+  lastStep: number;
+}
+
+interface FlameConeView {
+  mesh: THREE.Mesh;
+  mat: THREE.ShaderMaterial;
+  active: boolean;
+  age: number;
+  life: number;
+  seed: number;
+  len: number;
+  rad: number;
+}
+
+interface NovaView {
+  mesh: THREE.Mesh;
+  mat: THREE.ShaderMaterial;
+  active: boolean;
+  age: number;
+  life: number;
+}
+
+interface MoonSigilView {
+  mesh: THREE.Mesh;
+  mat: THREE.ShaderMaterial;
+  active: boolean;
+  age: number;
+  life: number;
+  base: number;
+}
+
+interface PointFlashView {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  active: boolean;
+  age: number;
+  life: number;
+  size: number;
+}
+
+interface BubbleFlashView {
+  mesh: THREE.Mesh;
+  mat: THREE.ShaderMaterial;
+  active: boolean;
+  age: number;
+  life: number;
+  pop: boolean;
+}
+
+/* ------------------------------------------------------------------ */
+/* VFX Manager                                                         */
+/* ------------------------------------------------------------------ */
 
 export class VFXManager {
+  private engine: Engine;
   private scene: THREE.Scene;
-  private engine: RenderEngine;
-  private factory: MeshFactory | null = null;
-  private floatRoot: HTMLElement;
-  private group = new THREE.Group();
+  private overlay: HTMLElement;
+  private clock = 0;
 
+  /* Particles */
+  private particleMesh: THREE.InstancedMesh;
   private particles: Particle[] = [];
-  private rings: ExpandingRing[] = [];
-  private slashes: SlashVfx[] = [];
-  private inkSlashes: InkSlashVfx[] = [];
-  private beams: BeamVfx[] = [];
-  private pillars: ConstructionPillarVfx[] = [];
-  private lightning: LightningSegment[] = [];
-  private boneSpikes: BoneSpikeVfx[] = [];
-  private meteors: MeteorVfx[] = [];
-  private verdicts: VerdictNovaVfx[] = [];
-  private decals: BloodDecal[] = [];
-  private floaters: FloatingText[] = [];
-  private zoneMeshes = new Map<number, ZoneEntry>();
-  private prismBeams = new Map<number, PrismBeamVisual>();
-  private lightPool: TransientLight[] = [];
+  private dummy = new THREE.Object3D();
 
-  // Shared geometries & materials
-  private sparkGeo = new THREE.OctahedronGeometry(0.12, 0);
-  private trailGeo = new THREE.OctahedronGeometry(0.09, 0);
-  private ringGeo = new THREE.RingGeometry(0.84, 1.0, 44);
-  private zoneGeo = new THREE.PlaneGeometry(2, 2);
-  private slashGeo = new THREE.PlaneGeometry(6.8, 3.4, 18, 4);
-  private beamGeo = new THREE.CylinderGeometry(0.08, 0.08, 1.0, 8);
-  private unitCylGeo = new THREE.CylinderGeometry(0.5, 0.5, 1.0, 6);
-  private prismBeamGeo = new THREE.CylinderGeometry(0.5, 0.5, 1.0, 16, 1, true);
-  private glowQuadGeo = new THREE.PlaneGeometry(1.0, 1.0);
-  private focusRingGeo = new THREE.TorusGeometry(0.42, 0.055, 6, 18);
-  private constructPillarGeo = new THREE.CylinderGeometry(0.85, 1.05, 6.5, 14, 1, true);
-  private pillarGeo = new THREE.CylinderGeometry(0.75, 1.15, 16.0, 14, 1, true);
-  private mistPuffGeo = new THREE.SphereGeometry(0.72, 10, 8);
-  private decalGeo = new THREE.CircleGeometry(0.65, 10);
-  private meteorCoreGeo = new THREE.SphereGeometry(0.42, 10, 8);
-  private meteorTailGeo = new THREE.ConeGeometry(0.36, 2.2, 8);
-  private coffinSpikeGeo = new THREE.ConeGeometry(0.34, 3.1, 5);
-  private moonDiscGeo = new THREE.CircleGeometry(1.75, 36);
-  private moonRingGeo = new THREE.RingGeometry(1.9, 2.28, 48);
-  private moonOuterGeo = new THREE.RingGeometry(2.65, 2.78, 48);
+  /* Projectiles */
+  private projViews = new Map<number, ProjectileView>();
+  private projPools: Record<string, ProjectileView[]> = {};
 
-  private matCrimson = new THREE.MeshBasicMaterial({
-    color: new THREE.Color(PALETTE.crimson).multiplyScalar(HDR.crimson),
-    toneMapped: false,
-  });
-  private matInk = new THREE.MeshBasicMaterial({ color: PALETTE.ink });
-  private matOrange = new THREE.MeshBasicMaterial({
-    color: new THREE.Color(PALETTE.torchFlame).multiplyScalar(HDR.torchFlame),
-    toneMapped: false,
-  });
-  private matViolet = new THREE.MeshBasicMaterial({
-    color: new THREE.Color(PALETTE.clottingViolet).multiplyScalar(HDR.violet),
-    toneMapped: false,
-  });
-  private matGold = new THREE.MeshBasicMaterial({
-    color: new THREE.Color(PALETTE.covenGold).multiplyScalar(HDR.covenGold),
-    toneMapped: false,
-  });
-  private matWhiteHot = new THREE.MeshBasicMaterial({
-    color: new THREE.Color(0xfff0f2).multiplyScalar(3.4),
-    toneMapped: false,
-  });
-  private matTeal = new THREE.MeshBasicMaterial({
-    color: new THREE.Color(PALETTE.soulTeal).multiplyScalar(HDR.soulTeal),
-    toneMapped: false,
-  });
-  private matCyan = new THREE.MeshBasicMaterial({
-    color: new THREE.Color(PALETTE.silverBolt).multiplyScalar(2.6),
-    toneMapped: false,
-  });
-  private matBone = new THREE.MeshStandardMaterial({
-    color: PALETTE.boneSpike,
-    roughness: 0.72,
-    metalness: 0.08,
-  });
-  private matObsidian = new THREE.MeshStandardMaterial({
-    color: PALETTE.obsidian,
-    roughness: 0.45,
-    metalness: 0.35,
-  });
-  private matSmoke = new THREE.MeshBasicMaterial({
-    color: 0x6c728a,
-    transparent: true,
-    opacity: 0.65,
-  });
-  private matMistPuff = new THREE.MeshBasicMaterial({
-    color: new THREE.Color(0x7d0a24),
-    transparent: true,
-    opacity: 0.22,
-    depthWrite: false,
-  });
+  /* Slashes */
+  private slashes: SlashView[] = [];
+  private slashIndex = 0;
 
-  // Reusable Range Ring & Spell Reticle
+  /* Zones */
+  private zoneViews = new Map<number, ZoneView>();
+
+  /* Rings */
+  private rings: RingView[] = [];
+  private ringIndex = 0;
+
+  /* Beams */
+  private beamStrands: BeamStrand[] = [];
+  private beamUsed = 0;
+  private enemyScratch = new Map<number, EnemyState>();
+
+  /* Lightning arcs */
+  private arcs: ArcView[] = [];
+  private arcCursor = 0;
+
+  /* Furnace flame cones */
+  private flames: FlameConeView[] = [];
+  private flameCursor = 0;
+
+  /* Nova shockwaves */
+  private novas: NovaView[] = [];
+  private novaCursor = 0;
+
+  /* Moon sigils */
+  private sigils: MoonSigilView[] = [];
+  private sigilCursor = 0;
+
+  /* Point flashes */
+  private flashes: PointFlashView[] = [];
+  private flashCursor = 0;
+
+  /* Shield bubble flashes */
+  private bubbles: BubbleFlashView[] = [];
+  private bubbleCursor = 0;
+
+  /* Weather field */
+  private weatherPoints: THREE.Points;
+  private weatherMat: THREE.ShaderMaterial;
+  private weatherGeo: THREE.BufferGeometry;
+  private weatherPosAttr: THREE.BufferAttribute;
+  private weatherDataAttr: THREE.BufferAttribute;
+  private weatherKind: WeatherKind | null = null;
+  private weatherCount = 0;
+  private weatherClock = 0;
+  private weatherPos = new Float32Array(WEATHER_MAX * 3);
+  private weatherVel = new Float32Array(WEATHER_MAX * 3);
+  private weatherData = new Float32Array(WEATHER_MAX * 4);
+  private weatherPhase = new Float32Array(WEATHER_MAX);
+  private weatherFocusX = 0;
+  private weatherFocusZ = 0;
+  private weatherHalf = 17;
+  private weatherViewH = 28;
+
+  /* Blood moon DOM overlay */
+  private moonRoot: HTMLDivElement | null = null;
+  private moonDisc: HTMLDivElement | null = null;
+  private moonFrac = 0;
+  private moonVisible = false;
+
+  /* Range & spell reticles */
+  private rangeGroup: THREE.Group;
   private rangeRing: THREE.Mesh;
   private rangeFill: THREE.Mesh;
-  private spellReticleCircle: THREE.Mesh;
-  private spellReticleArc: THREE.Mesh;
+  private rangeMat: THREE.MeshBasicMaterial;
+  private rangeFillMat: THREE.MeshBasicMaterial;
 
-  constructor(engine: RenderEngine, hudRoot: HTMLElement) {
+  private swoopGroup: THREE.Group;
+  private swoopMat: THREE.MeshBasicMaterial;
+  private swoopFillMat: THREE.MeshBasicMaterial;
+
+  /* DOM popups & orbs */
+  private popups: PopupView[] = [];
+  private orbs: OrbView[] = [];
+
+  /* Ambient timers */
+  private ambientAcc = new Map<string, number>();
+
+  /* Geometries / materials owned */
+  private ownedGeo: THREE.BufferGeometry[] = [];
+  private ownedMat: THREE.Material[] = [];
+
+  /* Scratch objects (no per-frame allocation) */
+  private tmpVec = new THREE.Vector3();
+  private tmpDir = new THREE.Vector3();
+  private tmpRight = new THREE.Vector3();
+  private tmpQ = new THREE.Quaternion();
+  private tmpA = new THREE.Vector3();
+  private tmpU = new THREE.Vector3();
+  private tmpV = new THREE.Vector3();
+
+  constructor(engine: Engine, scene: THREE.Scene, overlay: HTMLElement) {
     this.engine = engine;
-    this.scene = engine.scene;
-    this.scene.add(this.group);
+    this.scene = scene;
+    this.overlay = overlay;
 
-    this.ringGeo.rotateX(-Math.PI / 2);
-    this.zoneGeo.rotateX(-Math.PI / 2);
-    this.slashGeo.rotateX(-Math.PI / 2);
-    this.beamGeo.rotateX(Math.PI / 2);
-    this.unitCylGeo.rotateX(Math.PI / 2);
-    this.prismBeamGeo.rotateX(Math.PI / 2);
-    this.decalGeo.rotateX(-Math.PI / 2);
-    this.meteorTailGeo.rotateX(Math.PI / 2);
-    this.moonDiscGeo.rotateX(-Math.PI / 2);
-    this.moonRingGeo.rotateX(-Math.PI / 2);
-    this.moonOuterGeo.rotateX(-Math.PI / 2);
+    /* --- Particle pool --- */
+    const pGeo = new THREE.OctahedronGeometry(0.5, 0);
+    this.ownedGeo.push(pGeo);
+    const pMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.95, depthWrite: false });
+    this.ownedMat.push(pMat);
+    this.particleMesh = new THREE.InstancedMesh(pGeo, pMat, MAX_PARTICLES);
+    this.particleMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.particleMesh.frustumCulled = false;
+    this.particleMesh.layers.set(1);
+    this.particleMesh.count = 0;
+    this.particleMesh.renderOrder = 7;
+    // Initialize instanceColor so setColorAt works immediately.
+    const white = new THREE.Color(1, 1, 1);
+    for (let i = 0; i < MAX_PARTICLES; i++) this.particleMesh.setColorAt(i, white);
+    scene.add(this.particleMesh);
 
-    this.floatRoot = document.createElement('div');
-    this.floatRoot.className = 'floating-text-layer';
-    hudRoot.appendChild(this.floatRoot);
-
-    // Pooled 3 dynamic transient PointLights for juicy HDR impact flashes
-    for (let i = 0; i < 3; i++) {
-      const light = new THREE.PointLight(PALETTE.crimson, 0, 14, 1.6);
-      light.visible = false;
-      this.group.add(light);
-      this.lightPool.push({ light, life: 0, maxLife: 0.3, peakIntensity: 0, active: false });
+    /* --- Slash ribbons --- */
+    const slashGeo = createSlashGeometry(0.62, 3.2, 2.02, 40, 6);
+    this.ownedGeo.push(slashGeo);
+    for (let i = 0; i < 4; i++) {
+      const mat = createCrimsonSlashMaterial();
+      this.ownedMat.push(mat);
+      const mesh = new THREE.Mesh(slashGeo, mat);
+      mesh.layers.set(1);
+      mesh.visible = false;
+      mesh.renderOrder = 8;
+      mesh.frustumCulled = false;
+      scene.add(mesh);
+      this.slashes.push({ mesh, mat, age: 0, life: 0.62, active: false });
     }
 
-    // Range preview ring + soft interior disc
-    const rrGeo = new THREE.RingGeometry(0.955, 1.0, 56);
-    rrGeo.rotateX(-Math.PI / 2);
-    const rrMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(PALETTE.crimson).multiplyScalar(1.45),
-      transparent: true,
-      opacity: 0.72,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-      toneMapped: false,
-    });
-    this.rangeRing = new THREE.Mesh(rrGeo, rrMat);
-    this.rangeRing.position.y = 0.09;
-    this.rangeRing.visible = false;
-    this.rangeRing.userData.skipOutline = true;
-    this.group.add(this.rangeRing);
+    /* --- Impact rings --- */
+    const ringGeo = new THREE.RingGeometry(0.86, 1.0, 56).rotateX(-Math.PI / 2);
+    this.ownedGeo.push(ringGeo);
+    for (let i = 0; i < 16; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+      });
+      this.ownedMat.push(mat);
+      const mesh = new THREE.Mesh(ringGeo, mat);
+      mesh.layers.set(1);
+      mesh.visible = false;
+      mesh.renderOrder = 5;
+      scene.add(mesh);
+      this.rings.push({ mesh, mat, age: 0, life: 0.4, fromRadius: 0.3, toRadius: 1, active: false });
+    }
 
-    const rfGeo = new THREE.CircleGeometry(0.96, 48);
-    rfGeo.rotateX(-Math.PI / 2);
-    const rfMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(PALETTE.crimson),
+    /* --- Continuous beam strands --- */
+    const beamGeo = createBeamStrandGeometry(10);
+    this.ownedGeo.push(beamGeo);
+    for (let i = 0; i < BEAM_STRANDS; i++) {
+      const mat = createBeamMaterial('#FF1E42', '#FFF0D8');
+      this.ownedMat.push(mat);
+      const mesh = new THREE.Mesh(beamGeo, mat);
+      mesh.layers.set(1);
+      mesh.visible = false;
+      mesh.frustumCulled = false;
+      mesh.renderOrder = 9;
+      scene.add(mesh);
+      this.beamStrands.push({ mesh, mat, active: false });
+    }
+
+    /* --- Lightning arc ribbons --- */
+    for (let i = 0; i < ARC_COUNT; i++) {
+      const geo = createLightningRibbonGeometry(ARC_SEGMENTS);
+      this.ownedGeo.push(geo);
+      const posAttr = geo.getAttribute('position') as THREE.BufferAttribute;
+      const mat = createLightningMaterial('#C9A6FF');
+      this.ownedMat.push(mat);
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.layers.set(1);
+      mesh.visible = false;
+      mesh.frustumCulled = false;
+      mesh.renderOrder = 10;
+      scene.add(mesh);
+      this.arcs.push({
+        mesh,
+        mat,
+        posAttr,
+        positions: posAttr.array as Float32Array,
+        active: false,
+        age: 0,
+        life: 0.2,
+        ax: 0,
+        ay: 0,
+        az: 0,
+        bx: 0,
+        by: 0,
+        bz: 0,
+        width: 0.07,
+        jag: 0.1,
+        seed: 0,
+        lastStep: -1,
+      });
+    }
+
+    /* --- Furnace flame cones --- */
+    const flameGeo = createFlameConeGeometry(18);
+    this.ownedGeo.push(flameGeo);
+    for (let i = 0; i < FLAME_POOL; i++) {
+      const mat = createFlameConeMaterial('#FF4A1A', '#FFD27A');
+      this.ownedMat.push(mat);
+      const mesh = new THREE.Mesh(flameGeo, mat);
+      mesh.layers.set(1);
+      mesh.visible = false;
+      mesh.frustumCulled = false;
+      mesh.renderOrder = 8;
+      scene.add(mesh);
+      this.flames.push({ mesh, mat, active: false, age: 0, life: 0.34, seed: 0, len: 3, rad: 1 });
+    }
+
+    /* --- Nova shockwave discs --- */
+    const novaGeo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+    this.ownedGeo.push(novaGeo);
+    for (let i = 0; i < NOVA_POOL; i++) {
+      const mat = createNovaRingMaterial('#FF1E42');
+      this.ownedMat.push(mat);
+      const mesh = new THREE.Mesh(novaGeo, mat);
+      mesh.layers.set(1);
+      mesh.visible = false;
+      mesh.frustumCulled = false;
+      mesh.renderOrder = 4;
+      scene.add(mesh);
+      this.novas.push({ mesh, mat, active: false, age: 0, life: 0.9 });
+    }
+
+    /* --- Blood Moon sigils --- */
+    const sigilGeo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+    this.ownedGeo.push(sigilGeo);
+    for (let i = 0; i < SIGIL_POOL; i++) {
+      const mat = createMoonSigilMaterial();
+      this.ownedMat.push(mat);
+      const mesh = new THREE.Mesh(sigilGeo, mat);
+      mesh.layers.set(1);
+      mesh.visible = false;
+      mesh.frustumCulled = false;
+      mesh.renderOrder = 3;
+      scene.add(mesh);
+      this.sigils.push({ mesh, mat, active: false, age: 0, life: 2.5, base: 9 });
+    }
+
+    /* --- Point flashes (lightning nodes, crits, impacts) --- */
+    const flashGeo = new THREE.SphereGeometry(0.5, 10, 8);
+    this.ownedGeo.push(flashGeo);
+    for (let i = 0; i < FLASH_POOL; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
+      this.ownedMat.push(mat);
+      const mesh = new THREE.Mesh(flashGeo, mat);
+      mesh.layers.set(1);
+      mesh.visible = false;
+      mesh.frustumCulled = false;
+      mesh.renderOrder = 8;
+      scene.add(mesh);
+      this.flashes.push({ mesh, mat, active: false, age: 0, life: 0.2, size: 1 });
+    }
+
+    /* --- Shield bubble flashes --- */
+    const bubbleGeo = new THREE.SphereGeometry(0.72, 20, 12);
+    this.ownedGeo.push(bubbleGeo);
+    for (let i = 0; i < BUBBLE_POOL; i++) {
+      const mat = createShieldBubbleMaterial('#FFE07A');
+      this.ownedMat.push(mat);
+      const mesh = new THREE.Mesh(bubbleGeo, mat);
+      mesh.layers.set(1);
+      mesh.visible = false;
+      mesh.frustumCulled = false;
+      mesh.renderOrder = 6;
+      scene.add(mesh);
+      this.bubbles.push({ mesh, mat, active: false, age: 0, life: 0.4, pop: true });
+    }
+
+    /* --- Weather points --- */
+    this.weatherGeo = new THREE.BufferGeometry();
+    this.weatherPosAttr = new THREE.BufferAttribute(this.weatherPos, 3);
+    this.weatherPosAttr.setUsage(THREE.DynamicDrawUsage);
+    this.weatherDataAttr = new THREE.BufferAttribute(this.weatherData, 4);
+    this.weatherDataAttr.setUsage(THREE.DynamicDrawUsage);
+    this.weatherGeo.setAttribute('position', this.weatherPosAttr);
+    this.weatherGeo.setAttribute('aData', this.weatherDataAttr);
+    this.weatherGeo.setDrawRange(0, 0);
+    this.weatherMat = createWeatherPointsMaterial();
+    this.weatherPoints = new THREE.Points(this.weatherGeo, this.weatherMat);
+    this.weatherPoints.frustumCulled = false;
+    this.weatherPoints.layers.set(1);
+    this.weatherPoints.renderOrder = 6;
+    this.weatherPoints.visible = false;
+    this.ownedGeo.push(this.weatherGeo);
+    this.ownedMat.push(this.weatherMat);
+    scene.add(this.weatherPoints);
+
+    /* --- Range indicator --- */
+    this.rangeGroup = new THREE.Group();
+    this.rangeGroup.visible = false;
+    this.rangeMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(PALETTE.crimson).multiplyScalar(1.7),
+      transparent: true,
+      opacity: 0.95,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    });
+    this.rangeFillMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(PALETTE.crimson).multiplyScalar(0.9),
       transparent: true,
       opacity: 0.09,
-      side: THREE.DoubleSide,
       depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
     });
-    this.rangeFill = new THREE.Mesh(rfGeo, rfMat);
-    this.rangeFill.position.y = 0.085;
-    this.rangeFill.visible = false;
-    this.rangeFill.userData.skipOutline = true;
-    this.group.add(this.rangeFill);
+    this.ownedMat.push(this.rangeMat, this.rangeFillMat);
+    const rRingGeo = new THREE.RingGeometry(0.976, 1.0, 96).rotateX(-Math.PI / 2);
+    const rFillGeo = new THREE.CircleGeometry(1, 64).rotateX(-Math.PI / 2);
+    this.ownedGeo.push(rRingGeo, rFillGeo);
+    this.rangeRing = new THREE.Mesh(rRingGeo, this.rangeMat);
+    this.rangeFill = new THREE.Mesh(rFillGeo, this.rangeFillMat);
+    for (const m of [this.rangeRing, this.rangeFill]) {
+      m.layers.set(1);
+      m.renderOrder = 6;
+      this.rangeGroup.add(m);
+    }
+    this.rangeGroup.position.y = 0.09;
+    scene.add(this.rangeGroup);
 
-    // Spell targeting reticles
-    const srGeo = new THREE.RingGeometry(0.92, 1.0, 48);
-    srGeo.rotateX(-Math.PI / 2);
-    const srMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(PALETTE.crimsonBright).multiplyScalar(2.0),
+    /* --- Swoop reticle (exact ellipse footprint 5.0 x 2.6) --- */
+    this.swoopGroup = new THREE.Group();
+    this.swoopGroup.visible = false;
+    this.swoopMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color('#FF5A7A').multiplyScalar(1.9),
       transparent: true,
       opacity: 0.9,
-      side: THREE.DoubleSide,
       depthWrite: false,
-      toneMapped: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
     });
-    this.spellReticleCircle = new THREE.Mesh(srGeo, srMat);
-    this.spellReticleCircle.position.y = 0.13;
-    this.spellReticleCircle.visible = false;
-    this.spellReticleCircle.userData.skipOutline = true;
-    this.group.add(this.spellReticleCircle);
-
-    const saGeo = new THREE.PlaneGeometry(6.2, 3.0);
-    saGeo.rotateX(-Math.PI / 2);
-    const saMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(PALETTE.crimson).multiplyScalar(1.85),
+    this.swoopFillMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(PALETTE.crimson).multiplyScalar(1.1),
       transparent: true,
-      opacity: 0.45,
-      side: THREE.DoubleSide,
+      opacity: 0.11,
       depthWrite: false,
-      toneMapped: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
     });
-    this.spellReticleArc = new THREE.Mesh(saGeo, saMat);
-    this.spellReticleArc.position.y = 0.13;
-    this.spellReticleArc.visible = false;
-    this.spellReticleArc.userData.skipOutline = true;
-    this.group.add(this.spellReticleArc);
+    this.ownedMat.push(this.swoopMat, this.swoopFillMat);
+    const sRing = new THREE.Mesh(rRingGeo, this.swoopMat);
+    const sFill = new THREE.Mesh(rFillGeo, this.swoopFillMat);
+    for (const m of [sRing, sFill]) {
+      m.layers.set(1);
+      m.renderOrder = 6;
+      m.scale.set(2.5, 1, 1.3);
+      this.swoopGroup.add(m);
+    }
+    // inner crescent hint
+    const inner = new THREE.Mesh(rRingGeo, this.swoopMat);
+    inner.layers.set(1);
+    inner.renderOrder = 6;
+    inner.scale.set(1.55, 1, 0.62);
+    this.swoopGroup.add(inner);
+    this.swoopGroup.position.y = 0.1;
+    scene.add(this.swoopGroup);
+
+    /* --- Blood moon vignette / eclipse overlay (DOM) --- */
+    this.initMoonOverlay();
   }
 
-  public setMeshFactory(factory: MeshFactory): void {
-    this.factory = factory;
-  }
+  /* ================================================================ */
+  /* Particles                                                         */
+  /* ================================================================ */
 
-  public flashLight(
-    x: number,
-    y: number,
-    z: number,
-    color: number,
-    intensity = 28,
-    distance = 13,
-    duration = 0.28
-  ): void {
-    let slot = this.lightPool.find((l) => !l.active);
-    if (!slot) {
-      // Reuse the faintest currently running light
-      slot = this.lightPool.reduce((a, b) => {
-        const ra = a.light.intensity;
-        const rb = b.light.intensity;
-        return ra < rb ? a : b;
+  private emitBurst(x: number, y: number, z: number, o: BurstOptions): void {
+    const free = MAX_PARTICLES - this.particles.length;
+    const count = Math.min(o.count, free);
+    for (let i = 0; i < count; i++) {
+      const color = o.colors[Math.floor(Math.random() * o.colors.length)];
+      const ang = Math.random() * Math.PI * 2;
+      const sp = rand(o.speedMin, o.speedMax);
+      const cosEl = rand(-(o.spread ?? 0.4), 1);
+      const horiz = Math.sqrt(Math.max(0, 1 - cosEl * cosEl));
+      const r = o.radius ? Math.random() * o.radius : 0;
+      const life = rand(o.lifeMin, o.lifeMax);
+      this.particles.push({
+        x: x + Math.cos(ang) * r,
+        y: y + (o.radius ? Math.random() * o.radius * 0.5 : 0),
+        z: z + Math.sin(ang) * r,
+        vx: Math.cos(ang) * sp * horiz,
+        vy: sp * cosEl + (o.upBias ?? 0),
+        vz: Math.sin(ang) * sp * horiz,
+        life,
+        maxLife: life,
+        size: rand(o.sizeMin, o.sizeMax),
+        gravity: o.gravity ?? 0,
+        drag: o.drag ?? 1,
+        spin: rand(-6, 6),
+        rot: Math.random() * 6,
+        color,
       });
     }
-    slot.active = true;
-    slot.life = 0;
-    slot.maxLife = duration;
-    slot.peakIntensity = intensity;
-    slot.light.color.setHex(color);
-    slot.light.distance = distance;
-    slot.light.position.set(x, y, z);
-    slot.light.intensity = intensity;
-    slot.light.visible = true;
   }
 
-  public showRangeRing(x: number, z: number, radius: number, color: number = PALETTE.crimson): void {
-    this.rangeRing.visible = true;
-    this.rangeRing.position.set(x, 0.09, z);
-    this.rangeRing.scale.set(radius, 1, radius);
-    (this.rangeRing.material as THREE.MeshBasicMaterial).color.setHex(color).multiplyScalar(1.45);
-    this.rangeFill.visible = true;
-    this.rangeFill.position.set(x, 0.085, z);
-    this.rangeFill.scale.set(radius, 1, radius);
-    (this.rangeFill.material as THREE.MeshBasicMaterial).color.setHex(color);
-  }
-
-  public hideRangeRing(): void {
-    this.rangeRing.visible = false;
-    this.rangeFill.visible = false;
-  }
-
-  public updateSpellReticle(
-    spell: SpellId | null,
-    x: number,
-    z: number,
-    radius: number,
-    angle = 0
-  ): void {
-    if (!spell) {
-      this.spellReticleCircle.visible = false;
-      this.spellReticleArc.visible = false;
-      return;
-    }
-    if (spell === 'crimson_swoop') {
-      this.spellReticleCircle.visible = false;
-      this.spellReticleArc.visible = true;
-      this.spellReticleArc.position.set(x, 0.13, z);
-      this.spellReticleArc.rotation.y = -angle;
-    } else {
-      this.spellReticleArc.visible = false;
-      this.spellReticleCircle.visible = true;
-      this.spellReticleCircle.position.set(x, 0.13, z);
-      this.spellReticleCircle.scale.set(radius, 1, radius);
-      const col =
-        spell === 'blood_eclipse'
-          ? PALETTE.torchFlame
-          : spell === 'coven_verdict'
-          ? PALETTE.covenGold
-          : PALETTE.crimsonBright;
-      (this.spellReticleCircle.material as THREE.MeshBasicMaterial).color
-        .setHex(col)
-        .multiplyScalar(2.0);
-    }
-  }
-
-  public spawnTrailDot(
+  private emitParticle(
     x: number,
     y: number,
     z: number,
-    palette: 'crimson' | 'orange' | 'violet' | 'gold' | 'white' | 'teal' | 'cyan' = 'crimson',
-    scale = 0.85
+    vx: number,
+    vy: number,
+    vz: number,
+    size: number,
+    life: number,
+    color: THREE.Color,
+    gravity = 0,
+    drag = 1,
   ): void {
-    if (this.particles.length > 340) return;
-    const mat =
-      palette === 'orange'
-        ? this.matOrange
-        : palette === 'violet'
-        ? this.matViolet
-        : palette === 'gold'
-        ? this.matGold
-        : palette === 'white'
-        ? this.matWhiteHot
-        : palette === 'teal'
-        ? this.matTeal
-        : palette === 'cyan'
-        ? this.matCyan
-        : this.matCrimson;
-    const mesh = new THREE.Mesh(this.trailGeo, mat);
-    mesh.position.set(x, y, z);
-    mesh.scale.setScalar(scale);
-    mesh.userData.skipOutline = true;
-    this.group.add(mesh);
+    if (this.particles.length >= MAX_PARTICLES) return;
     this.particles.push({
-      mesh,
-      vx: (Math.random() - 0.5) * 0.45,
-      vy: 0.35 + Math.random() * 0.45,
-      vz: (Math.random() - 0.5) * 0.45,
-      life: 0,
-      maxLife: 0.22 + Math.random() * 0.12,
-      gravity: 0,
-      scale0: scale,
+      x, y, z, vx, vy, vz, life, maxLife: life, size, gravity, drag, spin: rand(-3, 3), rot: Math.random() * 6, color,
     });
   }
 
-  /**
-   * Rising translucent rune pillar for tower construction & upgrade celebrations
-   */
-  public spawnConstructionPillar(x: number, z: number, color: number = PALETTE.covenGold): void {
-    const mat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(color).multiplyScalar(2.4),
-      transparent: true,
-      opacity: 0.72,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      toneMapped: false,
-    });
-    const mesh = new THREE.Mesh(this.constructPillarGeo, mat);
-    mesh.position.set(x, 3.2, z);
-    mesh.userData.skipOutline = true;
-    this.group.add(mesh);
-    this.pillars.push({ mesh, mat, life: 0, maxLife: 0.52 });
-    this.flashLight(x, 2.2, z, color, 26, 12, 0.36);
-  }
-
-  public spawnBeam(
-    x1: number,
-    y1: number,
-    z1: number,
-    x2: number,
-    y2: number,
-    z2: number,
-    color: number = PALETTE.crimsonBright
-  ): void {
-    const start = new THREE.Vector3(x1, y1, z1);
-    const end = new THREE.Vector3(x2, y2, z2);
-    const dist = start.distanceTo(end);
-
-    // Outer ionized crimson sheath
-    const outerMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(color).multiplyScalar(3.1),
-      transparent: true,
-      opacity: 0.85,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      toneMapped: false,
-    });
-    const outer = new THREE.Mesh(this.beamGeo, outerMat);
-    outer.position.copy(start).add(end).multiplyScalar(0.5);
-    outer.scale.set(2.15, 2.15, Math.max(0.2, dist));
-    outer.lookAt(end);
-    outer.userData.skipOutline = true;
-    this.group.add(outer);
-    this.beams.push({ mesh: outer, life: 0, maxLife: 0.28 });
-
-    // Razor white-hot inner railgun core
-    const coreMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(0xfff5f6).multiplyScalar(4.0),
-      transparent: true,
-      opacity: 0.98,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      toneMapped: false,
-    });
-    const core = new THREE.Mesh(this.beamGeo, coreMat);
-    core.position.copy(start).add(end).multiplyScalar(0.5);
-    core.scale.set(0.85, 0.85, Math.max(0.2, dist));
-    core.lookAt(end);
-    core.userData.skipOutline = true;
-    this.group.add(core);
-    this.beams.push({ mesh: core, life: 0, maxLife: 0.2 });
-
-    // 3 Mach shock-rings along the rail-lance trajectory
-    const dir = new THREE.Vector3().subVectors(end, start).normalize();
-    const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
-    [0.25, 0.5, 0.75].forEach((frac, idx) => {
-      const p = new THREE.Vector3().lerpVectors(start, end, frac);
-      const rMat = new THREE.MeshBasicMaterial({
-        color: new THREE.Color(color).multiplyScalar(2.6),
-        transparent: true,
-        opacity: 0.88,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-        toneMapped: false,
-      });
-      const ring = new THREE.Mesh(this.ringGeo, rMat);
-      ring.position.copy(p);
-      ring.quaternion.copy(q);
-      ring.scale.setScalar(0.2 + idx * 0.08);
-      ring.userData.skipOutline = true;
-      this.group.add(ring);
-      this.rings.push({ mesh: ring, life: 0, maxLife: 0.24, maxScale: 0.78 + idx * 0.14 });
-    });
-
-    this.spawnBurst(x1, y1, z1, 6, 'crimson', 3.4);
-    this.spawnRing(x2, z2, 1.55, PALETTE.crimsonBright, 0.28);
-    this.flashLight(x2, 1.1, z2, PALETTE.crimsonBright, 26, 11, 0.22);
-  }
-
-  /**
-   * Persistent multi-layer GLSL Fresnel Vein Prism lock-on laser beams with spiraling
-   * plasma containment helices, billboarded muzzle/impact diffraction glows, ground burn ring,
-   * molten sparks, and dynamic impact light flashes.
-   */
-  public syncPrismBeams(
-    towers: TowerEntity[],
-    camera: THREE.Camera,
-    time: number,
-    dt: number
-  ): void {
-    const activeIds = new Set<number>();
-
-    for (const t of towers) {
-      if (t.type !== 'prism' || !t.beamActive || t.suppressedTimer > 0) continue;
-      activeIds.add(t.id);
-
-      let vis = this.prismBeams.get(t.id);
-      if (!vis) {
-        const group = new THREE.Group();
-        const coreMat = createPrismLaserMaterial();
-        const helixMat = createPrismHelixMaterial();
-        const sourceGlowMat = createRadialGlowMaterial(PALETTE.crimsonBright, 2.3);
-        const impactGlowMat = createRadialGlowMaterial(PALETTE.crimsonBright, 2.6);
-        const impactRingMat = new THREE.MeshBasicMaterial({
-          color: new THREE.Color(PALETTE.crimsonBright).multiplyScalar(2.4),
-          transparent: true,
-          opacity: 0.78,
-          side: THREE.DoubleSide,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-          toneMapped: false,
-        });
-        const focusRingMat = new THREE.MeshBasicMaterial({
-          color: new THREE.Color(PALETTE.covenGold).multiplyScalar(2.4),
-          transparent: true,
-          opacity: 0.85,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-          toneMapped: false,
-        });
-
-        const coreMesh = new THREE.Mesh(this.prismBeamGeo, coreMat);
-        const helixMesh = new THREE.Mesh(this.prismBeamGeo, helixMat);
-        const sourceGlow = new THREE.Mesh(this.glowQuadGeo, sourceGlowMat);
-        const impactGlow = new THREE.Mesh(this.glowQuadGeo, impactGlowMat);
-        const impactRing = new THREE.Mesh(this.ringGeo, impactRingMat);
-        const focusRing = new THREE.Mesh(this.focusRingGeo, focusRingMat);
-
-        coreMesh.userData.skipOutline = true;
-        helixMesh.userData.skipOutline = true;
-        sourceGlow.userData.skipOutline = true;
-        impactGlow.userData.skipOutline = true;
-        impactRing.userData.skipOutline = true;
-        focusRing.userData.skipOutline = true;
-
-        group.add(coreMesh, helixMesh, sourceGlow, impactGlow, impactRing, focusRing);
-        this.group.add(group);
-        vis = {
-          group,
-          coreMesh,
-          helixMesh,
-          sourceGlow,
-          impactGlow,
-          impactRing,
-          focusRing,
-          coreMat,
-          helixMat,
-          sourceGlowMat,
-          impactGlowMat,
-          impactRingMat,
-          focusRingMat,
-          sparkTimer: 0,
-          lightTimer: 0,
-        };
-        this.prismBeams.set(t.id, vis);
+  private updateParticles(dt: number): void {
+    const list = this.particles;
+    let alive = 0;
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      p.life -= dt;
+      if (p.life <= 0) continue;
+      p.vy += p.gravity * dt;
+      if (p.drag !== 1) {
+        const d = Math.pow(p.drag, dt * 60);
+        p.vx *= d;
+        p.vy *= d;
+        p.vz *= d;
       }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.z += p.vz * dt;
+      // soft floor bounce / settle
+      if (p.y < 0.04) {
+        p.y = 0.04;
+        p.vy = -p.vy * 0.25;
+        p.vx *= 0.6;
+        p.vz *= 0.6;
+      }
+      p.rot += p.spin * dt;
+      list[alive++] = p;
+    }
+    list.length = alive;
 
-      const heat = Math.max(0, Math.min(1, t.beamHeat));
-      const isHelios = t.tier === 3 && t.branch === 'A';
-      const sourceY = t.tier === 3 ? 2.85 : t.tier === 2 ? 2.62 : 2.38;
-      _vA.set(t.x, sourceY, t.z);
-      _vB.set(t.beamTargetX, 0.82, t.beamTargetZ);
-      const dist = Math.max(0.2, _vA.distanceTo(_vB));
-      _vMid.copy(_vA).add(_vB).multiplyScalar(0.5);
+    const mesh = this.particleMesh;
+    for (let i = 0; i < alive; i++) {
+      const p = list[i];
+      const lifeFrac = Math.min(1, p.life / p.maxLife);
+      const s = p.size * Math.pow(lifeFrac, 0.55);
+      this.dummy.position.set(p.x, p.y, p.z);
+      this.dummy.rotation.set(p.rot, p.rot * 0.7, p.rot * 0.3);
+      this.dummy.scale.setScalar(s);
+      this.dummy.updateMatrix();
+      mesh.setMatrixAt(i, this.dummy.matrix);
+      mesh.setColorAt(i, p.color);
+    }
+    mesh.count = alive;
+    if (alive > 0) {
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    }
+  }
 
-      const pulse = 1 + Math.sin(time * (22 + heat * 24) + t.id) * 0.14;
-      const beamRadius = (0.24 + heat * 0.24 + (isHelios ? 0.11 : 0)) * pulse;
-      const helixRadius = beamRadius * 1.65;
+  /* ================================================================ */
+  /* Ambient emitters (smoke, sparks, motes)                          */
+  /* ================================================================ */
 
-      // Update GLSL uniforms
-      vis.coreMat.uniforms.uTime.value = time;
-      vis.coreMat.uniforms.uHeat.value = heat;
-      vis.coreMat.uniforms.uLength.value = dist;
-      vis.coreMat.uniforms.uBeamColor.value.setHex(isHelios ? 0xff7b28 : PALETTE.crimson);
-      vis.coreMat.uniforms.uHotColor.value.setHex(isHelios ? 0xffe48a : 0xff9f38);
+  tickAmbient(dt: number, emitters: AmbientEmitter[]): void {
+    const seen = new Set<string>();
+    // Gently throttle per-emitter cadence on dense maps to protect the particle budget.
+    const load = emitters.length > 34 ? 1.45 : 1;
+    for (const em of emitters) {
+      seen.add(em.key);
+      const interval = (AMBIENT_INTERVAL[em.kind] ?? 0.25) * load;
+      let acc = (this.ambientAcc.get(em.key) ?? Math.random() * interval) + dt;
+      if (acc > interval * 3) acc = interval; // avoid bursts after tab stalls
+      while (acc >= interval) {
+        acc -= interval;
+        this.spawnAmbientParticle(em);
+      }
+      this.ambientAcc.set(em.key, acc);
+    }
+    // Drop stale keys (dead enemies etc.) periodically
+    if (this.ambientAcc.size > 140) {
+      for (const key of this.ambientAcc.keys()) {
+        if (!seen.has(key)) this.ambientAcc.delete(key);
+      }
+    }
+  }
 
-      vis.helixMat.uniforms.uTime.value = time;
-      vis.helixMat.uniforms.uHeat.value = heat;
-      vis.helixMat.uniforms.uLength.value = dist;
-      vis.helixMat.uniforms.uColor.value.setHex(isHelios ? PALETTE.covenGold : PALETTE.crimsonBright);
-
-      vis.coreMesh.position.copy(_vMid);
-      vis.coreMesh.scale.set(beamRadius, beamRadius, dist);
-      vis.coreMesh.lookAt(_vB);
-
-      vis.helixMesh.position.copy(_vMid);
-      vis.helixMesh.scale.set(helixRadius, helixRadius, dist);
-      vis.helixMesh.lookAt(_vB);
-
-      // Billboarded muzzle & impact soft diffraction glows
-      const flareCol = isHelios ? PALETTE.covenGold : PALETTE.crimsonBright;
-      vis.sourceGlowMat.uniforms.uColor.value.setHex(flareCol);
-      vis.sourceGlowMat.uniforms.uIntensity.value = 1.55 + heat * 0.62;
-      vis.sourceGlow.position.copy(_vA);
-      vis.sourceGlow.quaternion.copy(camera.quaternion);
-      vis.sourceGlow.scale.setScalar((1.45 + heat * 0.85 + (isHelios ? 0.35 : 0)) * pulse);
-
-      vis.impactGlowMat.uniforms.uColor.value.setHex(flareCol);
-      vis.impactGlowMat.uniforms.uIntensity.value = 1.75 + heat * 0.78;
-      vis.impactGlow.position.copy(_vB);
-      vis.impactGlow.quaternion.copy(camera.quaternion);
-      vis.impactGlow.scale.setScalar((1.75 + heat * 1.35 + (isHelios ? 0.45 : 0)) * pulse);
-
-      // Spinning emitter focus ring aimed down the laser
-      vis.focusRing.position.copy(_vA);
-      vis.focusRing.lookAt(_vB);
-      vis.focusRing.rotateZ(time * (4.5 + heat * 8.0));
-      vis.focusRing.scale.setScalar(0.75 + heat * 0.35);
-      vis.focusRingMat.color.setHex(isHelios ? PALETTE.covenGold : PALETTE.crimsonBright).multiplyScalar(1.75);
-
-      // Ground scorch burn ring right beneath target
-      vis.impactRing.position.set(t.beamTargetX, 0.08, t.beamTargetZ);
-      vis.impactRing.scale.setScalar((0.75 + heat * 0.72 + (isHelios ? 0.25 : 0)) * pulse);
-      vis.impactRingMat.color.setHex(isHelios ? PALETTE.covenGold : PALETTE.crimsonBright).multiplyScalar(1.65);
-      vis.impactRingMat.opacity = 0.48 + heat * 0.38;
-
-      // Directional molten sparks & heat smoke wisps
-      vis.sparkTimer += dt;
-      const sparkInterval = Math.max(0.035, 0.085 - heat * 0.045);
-      if (vis.sparkTimer >= sparkInterval) {
-        vis.sparkTimer = 0;
-        this.spawnBurst(
-          t.beamTargetX,
-          0.78,
-          t.beamTargetZ,
-          heat > 0.5 ? 3 : 2,
-          isHelios ? 'gold' : 'orange',
-          3.4 + heat * 2.4
-        );
-        if (Math.random() < 0.35) {
-          this.spawnBurst(t.beamTargetX, 0.9, t.beamTargetZ, 1, 'smoke', 1.4);
+  private spawnAmbientParticle(em: AmbientEmitter): void {
+    const jx = rand(-0.07, 0.07);
+    const jz = rand(-0.07, 0.07);
+    switch (em.kind) {
+      case 'chimney':
+        this.emitParticle(em.x + jx, em.y, em.z + jz, rand(-0.06, 0.06), rand(0.5, 0.8), rand(-0.05, 0.05), rand(0.16, 0.26), rand(1.8, 2.6), C_SMOKE, 0.04, 0.992);
+        break;
+      case 'forge':
+        if (Math.random() < 0.45) {
+          this.emitParticle(em.x + jx, em.y, em.z + jz, rand(-0.25, 0.25), rand(0.9, 1.6), rand(-0.1, 0.25), rand(0.045, 0.08), rand(0.45, 0.85), C_ORANGE, -1.6, 0.985);
+        } else {
+          this.emitParticle(em.x + jx, em.y, em.z + jz, rand(-0.1, 0.1), rand(0.5, 0.8), rand(-0.06, 0.06), rand(0.15, 0.24), rand(1.2, 1.8), C_INK, 0.03, 0.992);
         }
-      }
-
-      // Dynamic pulsing impact PointLight casting crimson/gold light onto nearby terrain & enemies
-      vis.lightTimer += dt;
-      if (vis.lightTimer >= 0.11) {
-        vis.lightTimer = 0;
-        this.flashLight(
-          t.beamTargetX,
-          1.15,
-          t.beamTargetZ,
-          isHelios ? PALETTE.covenGold : PALETTE.crimsonBright,
-          11 + heat * 10,
-          8 + heat * 5,
-          0.14
-        );
-      }
-    }
-
-    for (const [id, vis] of this.prismBeams.entries()) {
-      if (!activeIds.has(id)) {
-        this.group.remove(vis.group);
-        vis.coreMat.dispose();
-        vis.helixMat.dispose();
-        vis.sourceGlowMat.dispose();
-        vis.impactGlowMat.dispose();
-        vis.impactRingMat.dispose();
-        vis.focusRingMat.dispose();
-        this.prismBeams.delete(id);
-      }
+        break;
+      case 'brazier':
+        this.emitParticle(em.x + rand(-0.1, 0.1), em.y, em.z + rand(-0.1, 0.1), rand(-0.1, 0.1), rand(0.5, 0.95), rand(-0.1, 0.1), rand(0.035, 0.07), rand(0.6, 1.1), Math.random() < 0.5 ? C_HOLY : C_GOLD, -0.15, 0.985);
+        break;
+      case 'campfire':
+        if (Math.random() < 0.72) {
+          this.emitParticle(em.x + jx, em.y - 0.2, em.z + jz, rand(-0.35, 0.35), rand(0.9, 1.9), rand(-0.35, 0.35), rand(0.04, 0.075), rand(0.4, 0.9), Math.random() < 0.4 ? C_CRIMSON_HOT : C_ORANGE, -1.2, 0.985);
+        } else {
+          this.emitParticle(em.x + jx, em.y, em.z + jz, rand(-0.08, 0.08), rand(0.45, 0.7), rand(-0.06, 0.06), rand(0.09, 0.15), rand(0.9, 1.4), C_SMOKE, 0.03, 0.992);
+        }
+        break;
+      case 'mistVent':
+        this.emitParticle(em.x + jx, em.y, em.z + jz, rand(-0.16, 0.16), rand(0.7, 1.15), rand(-0.16, 0.16), rand(0.08, 0.15), rand(0.8, 1.3), Math.random() < 0.5 ? C_SCARLET : C_CRIMSON, 0.02, 0.985);
+        break;
+      case 'torch':
+        if (Math.random() < 0.72) {
+          this.emitParticle(em.x, em.y, em.z, rand(-0.25, 0.25), rand(0.4, 0.95), rand(-0.25, 0.25), rand(0.035, 0.065), rand(0.3, 0.55), Math.random() < 0.3 ? C_CRIMSON_HOT : C_ORANGE, -0.4, 0.97);
+        }
+        break;
+      case 'lantern':
+        // Slow warm gold motes drifting upward from lantern posts.
+        this.emitParticle(em.x + rand(-0.08, 0.08), em.y + rand(-0.05, 0.05), em.z + rand(-0.08, 0.08), rand(-0.08, 0.08), rand(0.16, 0.38), rand(-0.08, 0.08), rand(0.03, 0.055), rand(1.2, 2.2), Math.random() < 0.35 ? C_WHITE_HOT : C_LANTERN, -0.06, 0.992);
+        break;
+      case 'crystal':
+        // Violet / cold-blue shimmer lifting off rune crystals.
+        this.emitParticle(em.x + rand(-0.1, 0.1), em.y, em.z + rand(-0.1, 0.1), rand(-0.07, 0.07), rand(0.22, 0.5), rand(-0.07, 0.07), rand(0.03, 0.06), rand(0.9, 1.7), Math.random() < 0.5 ? C_CRYSTAL : C_CRYSTAL_B, -0.1, 0.99);
+        break;
+      case 'holy':
+        // White-gold sparkles rising from shrines & braziers.
+        this.emitParticle(em.x + rand(-0.09, 0.09), em.y, em.z + rand(-0.09, 0.09), rand(-0.1, 0.1), rand(0.45, 0.9), rand(-0.1, 0.1), rand(0.03, 0.06), rand(0.6, 1.25), Math.random() < 0.4 ? C_WHITE : C_GOLD_LIGHT, -0.2, 0.985);
+        break;
+      case 'embers':
+        // Lazy embers drifting sideways off ember piles.
+        this.emitParticle(em.x + rand(-0.14, 0.14), em.y, em.z + rand(-0.14, 0.14), rand(-0.3, 0.3), rand(0.35, 0.85), rand(-0.3, 0.3), rand(0.03, 0.06), rand(0.55, 1.1), Math.random() < 0.5 ? C_EMBER : C_ORANGE, -0.25, 0.98);
+        break;
     }
   }
 
-  /**
-   * Jagged 3D branching chain lightning bolt (Bloodcoil Arc 3B)
-   */
-  public spawnChainArc(points: { x: number; y: number; z: number }[]): void {
-    if (points.length < 2) return;
+  /* ================================================================ */
+  /* Projectile views                                                  */
+  /* ================================================================ */
 
-    const addSeg = (p1: THREE.Vector3, p2: THREE.Vector3, thickness: number, colorHex: number, dur = 0.22) => {
-      const dist = Math.max(0.05, p1.distanceTo(p2));
-      const mat = new THREE.MeshBasicMaterial({
-        color: new THREE.Color(colorHex).multiplyScalar(3.4),
+  private createProjectileView(p: ProjectileState): ProjectileView {
+    const key = `${p.kind}_${p.colorKind}`;
+    const pool = this.projPools[key];
+    // Cauldron pools are color-keyed; all share the same geometry otherwise.
+    if (pool && pool.length > 0) {
+      const v = pool.pop()!;
+      v.group.visible = true;
+      return v;
+    }
+    const group = new THREE.Group();
+    this.scene.add(group);
+    let wings: [THREE.Mesh, THREE.Mesh] | undefined;
+
+    const matFor = (r: number, g: number, b: number, additive = false): THREE.MeshBasicMaterial => {
+      const m = new THREE.MeshBasicMaterial({
+        color: col(r, g, b),
         transparent: true,
-        opacity: 0.98,
-        blending: THREE.AdditiveBlending,
+        opacity: additive ? 0.85 : 0.95,
         depthWrite: false,
-        toneMapped: false,
+        blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
       });
-      const mesh = new THREE.Mesh(this.unitCylGeo, mat);
-      mesh.position.copy(p1).add(p2).multiplyScalar(0.5);
-      mesh.scale.set(thickness, thickness, dist * 1.04);
-      mesh.lookAt(p2);
-      mesh.userData.skipOutline = true;
-      this.group.add(mesh);
-      this.lightning.push({ mesh, mat, life: 0, maxLife: dur });
+      this.ownedMat.push(m);
+      return m;
+    };
+    const meshOf = (geo: THREE.BufferGeometry, mat: THREE.Material, sx: number, sy: number, sz: number, rx = 0, ry = 0, rz = 0): THREE.Mesh => {
+      const m = new THREE.Mesh(geo, mat);
+      m.scale.set(sx, sy, sz);
+      m.rotation.set(rx, ry, rz);
+      m.castShadow = false;
+      m.receiveShadow = false;
+      m.frustumCulled = false;
+      group.add(m);
+      this.ownedGeo.push(geo);
+      return m;
     };
 
-    for (let i = 0; i < points.length - 1; i++) {
-      const a = new THREE.Vector3(points[i].x, points[i].y, points[i].z);
-      const b = new THREE.Vector3(points[i + 1].x, points[i + 1].y, points[i + 1].z);
-      const subSteps = 4;
-      const verts: THREE.Vector3[] = [a];
-      for (let s = 1; s < subSteps; s++) {
-        const u = s / subSteps;
-        const p = new THREE.Vector3().lerpVectors(a, b, u);
-        const jitter = i === 0 ? 0.45 : 0.34;
-        p.x += (Math.random() - 0.5) * jitter * 2;
-        p.y += (Math.random() - 0.35) * jitter * 1.6;
-        p.z += (Math.random() - 0.5) * jitter * 2;
-        verts.push(p);
-      }
-      verts.push(b);
+    if (p.kind === 'spire_bolt') {
+      meshOf(new THREE.OctahedronGeometry(0.5, 0), matFor(3.2, 0.16, 0.4), 0.2, 0.2, 0.95);
+      meshOf(new THREE.OctahedronGeometry(0.5, 0), matFor(4.2, 2.4, 2.7), 0.09, 0.09, 0.5);
+    } else if (p.kind === 'impale_lance') {
+      meshOf(new THREE.OctahedronGeometry(0.5, 0), matFor(3.5, 0.12, 0.35), 0.28, 0.28, 2.15);
+      meshOf(new THREE.OctahedronGeometry(0.5, 0), matFor(4.6, 3.1, 3.3), 0.12, 0.12, 1.45);
+    } else if (p.kind === 'cauldron_glob') {
+      const c = p.colorKind === 'tar' ? C_TAR : p.colorKind === 'miasma' ? C_SCARLET : C_CRIMSON;
+      meshOf(new THREE.IcosahedronGeometry(0.2, 1), matFor(c.r * 1.1, c.g * 1.1, c.b * 1.1), 1, 1, 1);
+      meshOf(new THREE.OctahedronGeometry(0.5, 0), matFor(c.r * 1.6, c.g * 1.6, c.b * 1.6), 0.24, 0.24, 0.24);
+    } else if (p.kind === 'ballista_bolt') {
+      // Heavy bone-and-crimson siege arrow with a white-hot barbs and a long glowing speed streak.
+      const bone = matFor(2.75, 2.3, 1.6);
+      const hot = matFor(4.5, 0.6, 0.5);
+      const finA = meshOf(new THREE.ConeGeometry(0.5, 1, 4), hot, 0.22, 0.42, 0.22, -Math.PI / 2);
+      finA.position.set(0, 0.13, -0.52);
+      const finB = meshOf(new THREE.ConeGeometry(0.5, 1, 4), hot, 0.22, 0.42, 0.22, -Math.PI / 2);
+      finB.position.set(0, -0.13, -0.52);
+      const shaft = meshOf(new THREE.CylinderGeometry(0.5, 0.5, 1, 6), bone, 0.075, 1.36, 0.075, Math.PI / 2);
+      shaft.position.set(0, 0, 0.08);
+      const head = meshOf(new THREE.OctahedronGeometry(0.5, 0), hot, 0.22, 0.22, 0.78);
+      head.position.set(0, 0, 0.88);
+      const core = meshOf(new THREE.OctahedronGeometry(0.5, 0), matFor(4.6, 3.7, 2.7), 0.09, 0.09, 0.5);
+      core.position.set(0, 0, 0.94);
+      const streak = meshOf(new THREE.OctahedronGeometry(0.5, 0), matFor(3.0, 0.24, 0.42, true), 0.075, 0.075, 2.9);
+      streak.position.set(0, 0, -1.4);
+      const streakCore = meshOf(new THREE.OctahedronGeometry(0.5, 0), matFor(4.4, 1.2, 0.75, true), 0.028, 0.028, 1.6);
+      streakCore.position.set(0, 0, -0.95);
+    } else if (p.kind === 'repeater_bolt') {
+      // Slim gold-bone repeater bolt.
+      const gold = matFor(3.4, 2.85, 1.5);
+      const shaft = meshOf(new THREE.CylinderGeometry(0.5, 0.5, 1, 6), gold, 0.038, 0.95, 0.038, Math.PI / 2);
+      shaft.position.set(0, 0, 0.02);
+      const head = meshOf(new THREE.OctahedronGeometry(0.5, 0), matFor(4.3, 1.55, 0.45), 0.1, 0.1, 0.4);
+      head.position.set(0, 0, 0.58);
+      const streak = meshOf(new THREE.OctahedronGeometry(0.5, 0), matFor(2.9, 1.2, 0.32, true), 0.032, 0.032, 1.55);
+      streak.position.set(0, 0, -0.78);
+    } else {
+      // Bat: tiny dark body + flapping wings + crimson eyes
+      const dark = matFor(0.07, 0.055, 0.11);
+      meshOf(new THREE.OctahedronGeometry(0.5, 0), dark, 0.17, 0.15, 0.3);
+      const wingGeo = new THREE.ConeGeometry(0.5, 1, 3);
+      const wL = meshOf(wingGeo, dark, 0.34, 0.03, 0.3, 0, 0, Math.PI / 2);
+      wL.position.set(-0.17, 0.02, 0);
+      const wingGeo2 = new THREE.ConeGeometry(0.5, 1, 3);
+      const wR = meshOf(wingGeo2, dark, 0.34, 0.03, 0.3, 0, 0, -Math.PI / 2);
+      wR.position.set(0.17, 0.02, 0);
+      wings = [wL, wR];
+      const eye = meshOf(new THREE.OctahedronGeometry(0.5, 0), matFor(3.0, 0.15, 0.35), 0.055, 0.055, 0.055);
+      eye.position.set(0, 0.03, 0.14);
+    }
+    // Layer 1 keeps transient VFX out of the ink pre-pass.
+    group.traverse((o) => o.layers.set(1));
+    return { kind: p.kind, poolKey: key, group, wings, trailAcc: 0, lastX: p.x, lastY: p.y, lastZ: p.z, spin: Math.random() * 6 };
+  }
 
-      for (let s = 0; s < verts.length - 1; s++) {
-        addSeg(verts[s], verts[s + 1], 0.13, PALETTE.chainArc, 0.24);
-        addSeg(verts[s], verts[s + 1], 0.05, PALETTE.prismCore, 0.18);
-        // Occasional branching twig off mid vertices
-        if (s === 1 || s === 2) {
-          const twigEnd = verts[s]
-            .clone()
-            .add(
-              new THREE.Vector3(
-                (Math.random() - 0.5) * 1.25,
-                Math.random() * 0.6 - 0.2,
-                (Math.random() - 0.5) * 1.25
-              )
-            );
-          addSeg(verts[s], twigEnd, 0.055, PALETTE.crimsonBright, 0.16);
+  syncProjectiles(projectiles: ProjectileState[], dt: number): void {
+    const seen = new Set<number>();
+    const dir = this.tmpDir;
+    for (const p of projectiles) {
+      seen.add(p.id);
+      let view = this.projViews.get(p.id);
+      if (!view) {
+        view = this.createProjectileView(p);
+        this.projViews.set(p.id, view);
+      }
+      view.group.position.set(p.x, p.y, p.z);
+      if (p.kind !== 'cauldron_glob') {
+        dir.set(p.vx, p.vy, p.vz);
+        if (dir.lengthSq() > 1e-5) {
+          dir.normalize();
+          view.group.quaternion.setFromUnitVectors(UNIT_Z, dir);
+        }
+        // bats bank & flap in local space
+        if (view.wings) {
+          view.spin += dt * 20;
+          const flap = Math.sin(view.spin) * 0.75;
+          view.wings[0].rotation.set(0, flap, Math.PI / 2);
+          view.wings[1].rotation.set(0, -flap, -Math.PI / 2);
+        }
+      } else {
+        // cauldron glob: derive travel direction from last position for trail
+        dir.set(p.x - view.lastX, p.y - view.lastY, p.z - view.lastZ);
+      }
+      // Trail particles
+      const step = p.kind === 'ballista_bolt' ? 0.02 : 0.024;
+      view.trailAcc += dt;
+      while (view.trailAcc >= step) {
+        view.trailAcc -= step;
+        if (p.kind === 'spire_bolt') {
+          this.emitParticle(p.x + rand(-0.04, 0.04), p.y + rand(-0.04, 0.04), p.z + rand(-0.04, 0.04), rand(-0.15, 0.15), rand(-0.1, 0.2), rand(-0.15, 0.15), rand(0.07, 0.12), 0.26, C_CRIMSON_DEEP, 0, 0.94);
+        } else if (p.kind === 'impale_lance') {
+          this.emitParticle(p.x + rand(-0.08, 0.08), p.y + rand(-0.08, 0.08), p.z + rand(-0.08, 0.08), rand(-0.3, 0.3), rand(-0.2, 0.3), rand(-0.3, 0.3), rand(0.1, 0.17), 0.38, Math.random() < 0.3 ? C_CRIMSON_HOT : C_CRIMSON, 0, 0.92);
+        } else if (p.kind === 'ballista_bolt') {
+          // Bright crimson-white wake + a few bone splinters flung backwards.
+          this.emitParticle(p.x + rand(-0.07, 0.07) - dir.x * 0.5, p.y + rand(-0.07, 0.07) - dir.y * 0.5, p.z + rand(-0.07, 0.07) - dir.z * 0.5, rand(-0.25, 0.25) - dir.x * 0.6, rand(-0.1, 0.25) - dir.y * 0.3, rand(-0.25, 0.25) - dir.z * 0.6, rand(0.09, 0.17), 0.34, Math.random() < 0.4 ? C_CRIMSON_WHITE : C_CRIMSON, 0, 0.93);
+          if (Math.random() < 0.55) {
+            this.emitParticle(p.x + rand(-0.05, 0.05) - dir.x * 0.95, p.y + rand(-0.05, 0.05) - dir.y * 0.6, p.z + rand(-0.05, 0.05) - dir.z * 0.95, rand(-0.2, 0.2), rand(0.0, 0.3), rand(-0.2, 0.2), rand(0.035, 0.065), 0.26, Math.random() < 0.5 ? C_FLAME_GOLD : C_WHITE, 0, 0.94);
+          }
+        } else if (p.kind === 'repeater_bolt') {
+          this.emitParticle(p.x + rand(-0.05, 0.05) - dir.x * 0.35, p.y + rand(-0.05, 0.05) - dir.y * 0.35, p.z + rand(-0.05, 0.05) - dir.z * 0.35, rand(-0.2, 0.2), rand(-0.05, 0.2), rand(-0.2, 0.2), rand(0.055, 0.1), 0.26, Math.random() < 0.5 ? C_FLAME_GOLD : C_GOLD_LIGHT, 0, 0.94);
+        } else if (p.kind === 'bat') {
+          this.emitParticle(p.x + rand(-0.05, 0.05), p.y + rand(-0.05, 0.05), p.z + rand(-0.05, 0.05), rand(-0.1, 0.1), rand(-0.2, 0.05), rand(-0.1, 0.1), rand(0.06, 0.1), 0.32, C_INK, 0, 0.95);
+        } else {
+          const c = p.colorKind === 'tar' ? C_TAR : p.colorKind === 'miasma' ? C_SCARLET : C_CRIMSON;
+          this.emitParticle(p.x + rand(-0.06, 0.06), p.y + rand(-0.06, 0.06), p.z + rand(-0.06, 0.06), rand(-0.2, 0.2), rand(0.05, 0.35), rand(-0.2, 0.2), rand(0.08, 0.14), 0.34, c, 0.4, 0.94);
         }
       }
-
-      // Spark burst at each chained enemy vertex
-      this.spawnBurst(b.x, b.y, b.z, 6, 'violet', 4.0);
-      this.spawnRing(b.x, b.z, 0.85, PALETTE.chainArc, 0.22);
+      view.lastX = p.x;
+      view.lastY = p.y;
+      view.lastZ = p.z;
     }
-
-    const firstHit = points[1];
-    this.flashLight(firstHit.x, 1.3, firstHit.z, PALETTE.chainArc, 26, 11, 0.22);
+    for (const [id, view] of this.projViews) {
+      if (seen.has(id)) continue;
+      this.releaseProjectileView(id, view);
+    }
   }
 
-  /**
-   * Animated erupting Bone Spike cluster (Bone Crypt / 3A Bone Impaler)
-   */
-  public spawnBoneSpikes(x: number, z: number, radius: number, kind: string = 'crypt'): void {
-    let cluster: THREE.Group;
-    let disposeOnEnd = false;
+  private releaseProjectileView(id: number, view: ProjectileView): void {
+    view.group.visible = false;
+    const pool = this.projPools[view.poolKey] ?? (this.projPools[view.poolKey] = []);
+    if (pool.length < 24) pool.push(view);
+    else this.scene.remove(view.group);
+    this.projViews.delete(id);
+  }
 
-    const optFactory = this.factory as (MeshFactory & { createBoneSpikeCluster?: () => THREE.Group }) | null;
-    if (optFactory?.createBoneSpikeCluster) {
-      cluster = optFactory.createBoneSpikeCluster();
-    } else {
-      cluster = new THREE.Group();
-      const spikes = kind === 'impaler' ? 9 : 6;
-      for (let i = 0; i < spikes; i++) {
-        const ang = (i / spikes) * Math.PI * 2 + Math.random() * 0.4;
-        const dist = i === 0 ? 0.05 : 0.35 + Math.random() * 0.65;
-        const h = i === 0 ? 2.1 : 1.0 + Math.random() * 0.9;
-        const cone = new THREE.Mesh(
-          this.coffinSpikeGeo,
-          i % 3 === 0 ? this.matObsidian : this.matBone
-        );
-        cone.scale.set(0.55, h / 3.1, 0.55);
-        cone.position.set(Math.cos(ang) * dist, h * 0.4, Math.sin(ang) * dist);
-        cone.rotation.z = -Math.cos(ang) * 0.24;
-        cone.rotation.x = Math.sin(ang) * 0.24;
-        cluster.add(cone);
+  clearProjectiles(): void {
+    for (const [id, view] of this.projViews) {
+      this.releaseProjectileView(id, view);
+    }
+  }
+
+  /* ================================================================ */
+  /* Continuous beams (Crimson Ray / Eclipse Ray / Prism of Ruin)      */
+  /* ================================================================ */
+
+  /**
+   * Drive every pooled beam strand from the live tower states. Only reads
+   * `id, x, z, dead` from enemies, so showcase code can pass lightweight fakes.
+   */
+  syncBeams(towers: TowerState[], enemies: EnemyState[], time: number): void {
+    const emap = this.enemyScratch;
+    emap.clear();
+    for (let i = 0; i < enemies.length; i++) {
+      const e = enemies[i];
+      if (e && !e.dead) emap.set(e.id, e);
+    }
+    this.beamUsed = 0;
+
+    for (let ti = 0; ti < towers.length; ti++) {
+      const t = towers[ti];
+      if (!t || t.type !== 'beam' || !t.beamActive) continue;
+      const branch: TowerBranch | null = t.branch ?? null;
+      const heat = clamp01(t.beamHeat ?? 0);
+      const def = getTowerLevelDef('beam', t.level ?? 1, branch);
+      const range = def.range ?? 5.5;
+      const beamWidth = def.beamWidth ?? 0.26;
+      // Emitter height at the lens: hovers in the 1.9..2.1 band, varied by tower id.
+      const oy = 1.95 + ((hashString(t.id) % 15) * 0.01);
+      const ids = t.beamTargetIds ?? [];
+      const aimX = t.aimX ?? t.x;
+      const aimZ = t.aimZ ?? t.z;
+
+      if (branch === 'A') {
+        // Eclipse Ray: wide solar piercing lance toward the primary target / aim point.
+        let dx = 0;
+        let dz = 0;
+        let hasDir = false;
+        if (t.aimActive) {
+          const ax = aimX - t.x;
+          const az = aimZ - t.z;
+          const l = Math.hypot(ax, az);
+          if (l > 0.02) {
+            dx = ax / l;
+            dz = az / l;
+            hasDir = true;
+          }
+        }
+        if (!hasDir) {
+          for (let k = 0; k < ids.length; k++) {
+            const e = emap.get(ids[k]);
+            if (!e) continue;
+            const ax = e.x - t.x;
+            const az = e.z - t.z;
+            const l = Math.hypot(ax, az);
+            if (l < 0.03) continue;
+            dx = ax / l;
+            dz = az / l;
+            hasDir = true;
+            break;
+          }
+        }
+        if (!hasDir) continue;
+        const len = range * 1.3;
+        const ripple = Math.sin(time * 31 + oy * 17) * 0.022;
+        const r = beamWidth * 0.44 * (0.86 + heat * 0.5 + ripple);
+        const seed = 1.31 + ti * 2.17;
+        this.useBeamStrand(t.x, oy, t.z, dx, dz, len, r, heat, ECLIPSE_BODY, ECLIPSE_CORE, 3.3, 0.86, time, seed);
+        this.useBeamStrand(t.x, oy, t.z, dx, dz, len, r * 0.36, Math.min(1, heat + 0.28), ECLIPSE_CORE, WHITE_CORE, 4.5, 0.95, time, seed + 4.1);
+      } else if (branch === 'B') {
+        // Prism of Ruin: up to three coloured strands, one per beam target.
+        let made = 0;
+        for (let k = 0; k < ids.length && made < 3; k++) {
+          const e = emap.get(ids[k]);
+          if (!e) continue;
+          const ax = e.x - t.x;
+          const az = e.z - t.z;
+          const l = Math.hypot(ax, az);
+          if (l < 0.03) continue;
+          const r = Math.max(0.075, beamWidth * 0.46) * (0.82 + heat * 0.55 + Math.sin(time * 37 + made * 2.3) * 0.025);
+          this.useBeamStrand(t.x, oy, t.z, ax / l, az / l, l, r, heat, PRISM_COLORS[made % 3], PRISM_CORE, 3.6, 0.95, time, 2.6 + ti * 1.37 + made * 3.1);
+          made++;
+        }
+        if (made === 0 && t.aimActive) {
+          const ax = aimX - t.x;
+          const az = aimZ - t.z;
+          const l = Math.hypot(ax, az);
+          if (l > 0.05) {
+            const r = Math.max(0.075, beamWidth * 0.46) * (0.82 + heat * 0.55);
+            this.useBeamStrand(t.x, oy, t.z, ax / l, az / l, l, r, heat, PRISM_COLORS[0], PRISM_CORE, 3.6, 0.95, time, 2.6 + ti * 1.37);
+          }
+        }
+      } else {
+        // Base Crimson Ray: one crimson lash with a white-hot core.
+        let dx = 0;
+        let dz = 0;
+        let len = 0;
+        let hasDir = false;
+        for (let k = 0; k < ids.length; k++) {
+          const e = emap.get(ids[k]);
+          if (!e) continue;
+          const ax = e.x - t.x;
+          const az = e.z - t.z;
+          const l = Math.hypot(ax, az);
+          if (l < 0.03) continue;
+          dx = ax / l;
+          dz = az / l;
+          len = l;
+          hasDir = true;
+          break;
+        }
+        if (!hasDir && t.aimActive) {
+          const ax = aimX - t.x;
+          const az = aimZ - t.z;
+          const l = Math.hypot(ax, az);
+          if (l > 0.05) {
+            dx = ax / l;
+            dz = az / l;
+            len = l;
+            hasDir = true;
+          }
+        }
+        if (!hasDir) continue;
+        const lvl = t.level ?? 1;
+        const r = Math.max(0.085, beamWidth * 0.46) * (0.82 + heat * 0.62 + Math.sin(time * 33 + ti * 5.1) * 0.03) * (lvl >= 2 ? 1.06 : 1);
+        const seed = 0.77 + ti * 2.71;
+        this.useBeamStrand(t.x, oy, t.z, dx, dz, len, r, heat, BEAM_CRIMSON, CRIMSON_CORE, 3.3 + lvl * 0.2, 0.95, time, seed);
+        this.useBeamStrand(t.x, oy, t.z, dx, dz, len, r * 0.4, Math.min(1, heat + 0.3), CRIMSON_CORE, WHITE_CORE, 4.1, 0.9, time, seed + 5.3);
       }
-      disposeOnEnd = false;
     }
 
-    const isImpaler = kind === 'impaler';
-    const targetScale = (radius / 1.65) * (isImpaler ? 1.2 : 0.95);
-    cluster.position.set(x, -0.35, z);
-    cluster.rotation.y = Math.random() * Math.PI * 2;
-    cluster.scale.set(targetScale, 0.05, targetScale);
-    this.group.add(cluster);
-
-    this.boneSpikes.push({
-      group: cluster,
-      life: 0,
-      maxLife: 0.82, // 0.09 up + 0.28 hold + 0.45 retract
-      targetScale,
-      disposeOnEnd,
-    });
-
-    this.spawnRing(x, z, radius * 1.05, isImpaler ? PALETTE.crimsonBright : PALETTE.bone, 0.36);
-    this.spawnBurst(x, 0.25, z, isImpaler ? 14 : 9, isImpaler ? 'crimson' : 'smoke', 4.4);
-    if (isImpaler) {
-      this.flashLight(x, 1.0, z, PALETTE.crimson, 18, 9, 0.22);
+    for (let i = this.beamUsed; i < this.beamStrands.length; i++) {
+      const s = this.beamStrands[i];
+      if (s.active) {
+        s.active = false;
+        s.mesh.visible = false;
+      }
     }
   }
+
+  private useBeamStrand(
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dz: number,
+    len: number,
+    radius: number,
+    heat: number,
+    color: THREE.Color,
+    core: THREE.Color,
+    intensity: number,
+    opacity: number,
+    time: number,
+    seed: number,
+  ): void {
+    if (this.beamUsed >= this.beamStrands.length || len <= 0.01) return;
+    const s = this.beamStrands[this.beamUsed++];
+    // End point hovers at enemy chest height with a breath of bob.
+    const ey = 0.72 + 0.07 * Math.sin(time * 2.1 + seed);
+    this.tmpA.set(dx * len, ey - oy, dz * len);
+    const dist = this.tmpA.length() || 0.001;
+    this.tmpA.multiplyScalar(1 / dist);
+    this.tmpQ.setFromUnitVectors(UNIT_Z, this.tmpA);
+    const flick = 1 + 0.065 * Math.sin(time * 39 + seed * 13.7) + 0.03 * Math.sin(time * 71 + seed * 5.1);
+    s.mesh.position.set(ox, oy, oz);
+    s.mesh.quaternion.copy(this.tmpQ);
+    s.mesh.scale.set(radius * flick, radius * flick, dist);
+    s.mesh.visible = true;
+    s.active = true;
+    const u = s.mat.uniforms;
+    u.uTime.value = time;
+    u.uHeat.value = heat;
+    u.uOpacity.value = opacity;
+    u.uIntensity.value = intensity * (0.86 + heat * 0.38);
+    u.uSeed.value = seed;
+    u.uColor.value.copy(color);
+    u.uCore.value.copy(core);
+  }
+
+  /* ================================================================ */
+  /* Lightning arcs                                                    */
+  /* ================================================================ */
+
+  private spawnArc(
+    ax: number,
+    ay: number,
+    az: number,
+    bx: number,
+    by: number,
+    bz: number,
+    life: number,
+    width: number,
+    jag: number,
+    color: THREE.Color,
+    core: THREE.Color,
+    intensity: number,
+  ): void {
+    if (this.arcs.length === 0) return;
+    const a = this.arcs[this.arcCursor];
+    this.arcCursor = (this.arcCursor + 1) % this.arcs.length;
+    a.active = true;
+    a.age = 0;
+    a.life = life;
+    a.ax = ax;
+    a.ay = ay;
+    a.az = az;
+    a.bx = bx;
+    a.by = by;
+    a.bz = bz;
+    a.width = width;
+    a.jag = jag;
+    a.seed = Math.random() * 100;
+    a.lastStep = 0;
+    a.mesh.visible = true;
+    const u = a.mat.uniforms;
+    u.uColor.value.copy(color);
+    u.uCore.value.copy(core);
+    u.uIntensity.value = intensity;
+    u.uOpacity.value = 1;
+    u.uTime.value = this.clock;
+    this.rebuildArc(a, 0);
+  }
+
+  /** Rebuild the camera-facing jagged ribbon for one arc. Allocation-free. */
+  private rebuildArc(a: ArcView, step: number): void {
+    const segs = ARC_SEGMENTS;
+    const cam = this.engine.camera;
+    cam.updateMatrixWorld();
+    const right = this.tmpRight.setFromMatrixColumn(cam.matrixWorld, 0).normalize();
+    const dx = a.bx - a.ax;
+    const dy = a.by - a.ay;
+    const dz = a.bz - a.az;
+    const len = Math.sqrt(dx * dx + dy * dy + dz * dz) || 0.001;
+    const tx = dx / len;
+    const ty = dy / len;
+    const tz = dz / len;
+    // Screen-horizontal perpendicular to the arc, then the in-plane perpendicular.
+    const dotR = right.x * tx + right.y * ty + right.z * tz;
+    const ux = right.x - tx * dotR;
+    const uy = right.y - ty * dotR;
+    const uz = right.z - tz * dotR;
+    const ul = Math.sqrt(ux * ux + uy * uy + uz * uz);
+    if (ul > 1e-4) {
+      this.tmpU.set(ux / ul, uy / ul, uz / ul);
+    } else {
+      // Arc runs along the camera-right axis: fall back to a perpendicular of the tangent.
+      this.tmpU.crossVectors(this.tmpA.set(tx, ty, tz), UP);
+      if (this.tmpU.lengthSq() < 1e-5) this.tmpU.set(1, 0, 0);
+      else this.tmpU.normalize();
+    }
+    this.tmpV.crossVectors(this.tmpA.set(tx, ty, tz), this.tmpU).normalize();
+    const vx = this.tmpV.x;
+    const vy = this.tmpV.y;
+    const vz = this.tmpV.z;
+    const amp = a.jag * len + 0.025;
+    const seed = a.seed + step * 17.31;
+    const arr = a.positions;
+    for (let i = 0; i <= segs; i++) {
+      const s = i / segs;
+      const env = Math.sin(s * Math.PI);
+      const envW = Math.pow(env, 0.65);
+      const offU = (hashJitter(i, seed) * 2 - 1) * amp * env;
+      const offV = (hashJitter(i + 37, seed * 1.7) * 2 - 1) * amp * env * 0.78;
+      const px = a.ax + tx * len * s + this.tmpU.x * offU + vx * offV;
+      const py = a.ay + ty * len * s + this.tmpU.y * offU + vy * offV;
+      const pz = a.az + tz * len * s + this.tmpU.z * offU + vz * offV;
+      const w = a.width * (0.6 + 0.4 * envW) * (0.8 + 0.4 * hashJitter(i + 91, seed));
+      const o = i * 6;
+      arr[o] = px - right.x * w;
+      arr[o + 1] = py - right.y * w;
+      arr[o + 2] = pz - right.z * w;
+      arr[o + 3] = px + right.x * w;
+      arr[o + 4] = py + right.y * w;
+      arr[o + 5] = pz + right.z * w;
+    }
+    a.posAttr.needsUpdate = true;
+  }
+
+  private updateArcs(dt: number): void {
+    for (let i = 0; i < this.arcs.length; i++) {
+      const a = this.arcs[i];
+      if (!a.active) continue;
+      a.age += dt;
+      if (a.age >= a.life) {
+        a.active = false;
+        a.mesh.visible = false;
+        continue;
+      }
+      const f = a.age / a.life;
+      // Re-jag ~30 times per second so the bolt crackles.
+      const step = Math.floor(a.age / 0.032);
+      if (step !== a.lastStep) {
+        a.lastStep = step;
+        this.rebuildArc(a, step);
+      }
+      a.mat.uniforms.uTime.value = this.clock;
+      a.mat.uniforms.uOpacity.value = (1 - f * f) * (0.8 + 0.2 * Math.sin(a.age * 95 + a.seed));
+    }
+  }
+
+  /* ================================================================ */
+  /* Pooled secondary effect helpers                                   */
+  /* ================================================================ */
+
+  private spawnPointFlash(x: number, y: number, z: number, color: THREE.Color, size: number, life: number): void {
+    const f = this.flashes[this.flashCursor];
+    this.flashCursor = (this.flashCursor + 1) % this.flashes.length;
+    f.active = true;
+    f.age = 0;
+    f.life = Math.max(0.04, life);
+    f.size = size;
+    f.mesh.position.set(x, y, z);
+    f.mesh.scale.setScalar(size * 0.3);
+    f.mesh.visible = true;
+    f.mat.color.copy(color);
+    f.mat.opacity = 1;
+  }
+
+  private updateFlashes(dt: number): void {
+    for (const f of this.flashes) {
+      if (!f.active) continue;
+      f.age += dt;
+      const fr = f.age / f.life;
+      if (fr >= 1) {
+        f.active = false;
+        f.mesh.visible = false;
+        continue;
+      }
+      const e = 1 - Math.pow(1 - fr, 2.4);
+      f.mesh.scale.setScalar(f.size * (0.35 + 0.9 * e));
+      f.mat.opacity = Math.pow(1 - fr, 2.0) * 0.95;
+    }
+  }
+
+  private spawnBubbleFlash(x: number, z: number, pop: boolean, life: number): void {
+    const b = this.bubbles[this.bubbleCursor];
+    this.bubbleCursor = (this.bubbleCursor + 1) % this.bubbles.length;
+    b.active = true;
+    b.age = 0;
+    b.life = life;
+    b.pop = pop;
+    b.mesh.position.set(x, 0.88, z);
+    b.mesh.visible = true;
+    b.mat.uniforms.uTime.value = this.clock;
+    b.mat.uniforms.uOpacity.value = 1;
+  }
+
+  private updateBubbles(dt: number): void {
+    for (const b of this.bubbles) {
+      if (!b.active) continue;
+      b.age += dt;
+      const f = b.age / b.life;
+      if (f >= 1) {
+        b.active = false;
+        b.mesh.visible = false;
+        continue;
+      }
+      const e = 1 - Math.pow(1 - f, 2.2);
+      if (b.pop) {
+        b.mesh.scale.setScalar(0.95 + 0.8 * e);
+        b.mat.uniforms.uOpacity.value = Math.pow(1 - f, 1.4) * 1.15;
+      } else {
+        b.mesh.scale.setScalar(1.65 - 0.82 * e);
+        b.mat.uniforms.uOpacity.value = Math.pow(Math.sin(Math.PI * f), 0.7) * 0.9;
+      }
+      b.mesh.rotation.y = this.clock * 0.9;
+      b.mat.uniforms.uTime.value = this.clock;
+    }
+  }
+
+  private updateFlames(dt: number): void {
+    for (const f of this.flames) {
+      if (!f.active) continue;
+      f.age += dt;
+      const fr = f.age / f.life;
+      if (fr >= 1) {
+        f.active = false;
+        f.mesh.visible = false;
+        continue;
+      }
+      const e = 1 - Math.pow(1 - fr, 2);
+      const w = 0.7 + 0.4 * e;
+      f.mesh.scale.set(f.rad * w, f.rad * w, f.len * (0.82 + 0.26 * e));
+      const env = fr < 0.16 ? fr / 0.16 : Math.pow(1 - (fr - 0.16) / 0.84, 1.25);
+      f.mat.uniforms.uOpacity.value = env;
+      f.mat.uniforms.uTime.value = this.clock;
+    }
+  }
+
+  private updateNovas(dt: number): void {
+    for (const n of this.novas) {
+      if (!n.active) continue;
+      n.age += dt;
+      const fr = n.age / n.life;
+      if (fr >= 1) {
+        n.active = false;
+        n.mesh.visible = false;
+        continue;
+      }
+      const e = 1 - Math.pow(1 - fr, 2.4);
+      n.mat.uniforms.uProgress.value = 0.04 + 0.92 * e;
+      n.mat.uniforms.uOpacity.value = 1 - smooth01(0.62, 1, fr) * 0.92;
+      n.mat.uniforms.uTime.value = this.clock;
+    }
+  }
+
+  private updateSigils(dt: number): void {
+    for (const s of this.sigils) {
+      if (!s.active) continue;
+      s.age += dt;
+      const fr = s.age / s.life;
+      if (fr >= 1) {
+        s.active = false;
+        s.mesh.visible = false;
+        continue;
+      }
+      const e = 1 - Math.pow(1 - fr, 2);
+      const sc = s.base * (0.58 + 0.5 * e);
+      s.mesh.scale.set(sc, 1, sc);
+      s.mesh.rotation.y = fr * 0.85;
+      s.mat.uniforms.uOpacity.value = smooth01(0, 0.16, fr) * (1 - smooth01(0.6, 1, fr));
+      s.mat.uniforms.uTime.value = this.clock;
+    }
+  }
+
+  /* ================================================================ */
+  /* Zones (Blood Mist / Boiling Miasma pools)                        */
+  /* ================================================================ */
+
+  syncZones(zones: GroundZoneState[], time: number): void {
+    const seen = new Set<number>();
+    for (const z of zones) {
+      seen.add(z.id);
+      let view = this.zoneViews.get(z.id);
+      if (!view) {
+        const isMist = z.kind === 'mist';
+        const mat = createGroundMistMaterial(
+          isMist ? '#7A0A24' : '#B32A0C',
+          isMist ? '#FF5A7A' : '#FFC44A',
+          isMist ? 1.35 : 1.75,
+        );
+        this.ownedMat.push(mat);
+        const geo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+        this.ownedGeo.push(geo);
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.layers.set(1);
+        mesh.renderOrder = 4;
+        mesh.frustumCulled = false;
+        mesh.position.set(z.x, isMist ? 0.075 : 0.068, z.z);
+        const d = (z.kind === 'mist' ? 1.16 : 1.12) * z.radius * 2;
+        mesh.scale.set(d, 1, d);
+        this.scene.add(mesh);
+        view = { mesh, mat, kind: z.kind };
+        this.zoneViews.set(z.id, view);
+      }
+      const elapsed = z.duration - z.remaining;
+      const fadeIn = Math.min(1, elapsed / 0.38);
+      const fadeOut = Math.min(1, z.remaining / 0.65);
+      const life = elapsed / Math.max(0.01, z.duration);
+      view.mat.uniforms.uTime.value = time + z.id * 0.7;
+      view.mat.uniforms.uOpacity.value = Math.max(0, Math.min(fadeIn, fadeOut)) * (0.86 + 0.14 * Math.sin(life * Math.PI));
+    }
+    for (const [id, view] of this.zoneViews) {
+      if (seen.has(id)) continue;
+      this.scene.remove(view.mesh);
+      view.mat.dispose();
+      view.mesh.geometry.dispose();
+      this.zoneViews.delete(id);
+    }
+  }
+
+  /* ================================================================ */
+  /* Slash ribbons & shockwave rings                                   */
+  /* ================================================================ */
+
+  spawnSlash(x: number, z: number, angle: number): void {
+    const s = this.slashes[this.slashIndex];
+    this.slashIndex = (this.slashIndex + 1) % this.slashes.length;
+    s.active = true;
+    s.age = 0;
+    s.life = 0.62;
+    s.mesh.position.set(x, 0.105, z);
+    s.mesh.rotation.y = angle;
+    s.mat.uniforms.uProgress.value = 0;
+    s.mat.uniforms.uOpacity.value = 1;
+    s.mat.uniforms.uTime.value = Math.random() * 10;
+    s.mesh.visible = true;
+  }
+
+  spawnRing(x: number, z: number, fromRadius: number, toRadius: number, color: THREE.Color, life = 0.42, y = 0.1): void {
+    const r = this.rings[this.ringIndex];
+    this.ringIndex = (this.ringIndex + 1) % this.rings.length;
+    r.active = true;
+    r.age = 0;
+    r.life = life;
+    r.fromRadius = fromRadius;
+    r.toRadius = toRadius;
+    r.mesh.position.set(x, y, z);
+    r.mesh.scale.set(fromRadius, 1, fromRadius);
+    r.mat.color.copy(color);
+    r.mat.opacity = 0.9;
+    r.mesh.visible = true;
+  }
+
+  /* ================================================================ */
+  /* High-level event VFX                                              */
+  /* ================================================================ */
+
+  /** Type-flavoured kill burst (silver shards, holy gold, embers, violet arcana, ...). */
+  enemyDeath(x: number, z: number, type: string): void {
+    if (type === 'knight' || type === 'paladin' || type === 'battering_ram') {
+      const heavy = type === 'battering_ram';
+      const mid = type === 'paladin';
+      // Ink + silver shards
+      this.emitBurst(x, 0.6, z, {
+        count: heavy ? 18 : 12,
+        colors: [C_INK, C_INK, C_CRIMSON_DEEP, C_DUST],
+        speedMin: 1.2,
+        speedMax: 3.4,
+        sizeMin: 0.09,
+        sizeMax: 0.2,
+        lifeMin: 0.4,
+        lifeMax: 0.8,
+        gravity: -8.5,
+        drag: 0.985,
+        upBias: 1.3,
+        spread: 0.15,
+        radius: 0.22,
+      });
+      this.emitBurst(x, 0.95, z, {
+        count: heavy ? 22 : mid ? 16 : 12,
+        colors: [C_SILVER, C_SILVER, C_WHITE, C_DUST],
+        speedMin: 2.0,
+        speedMax: heavy ? 5.0 : 4.2,
+        sizeMin: 0.06,
+        sizeMax: 0.14,
+        lifeMin: 0.35,
+        lifeMax: 0.72,
+        gravity: -9,
+        drag: 0.985,
+        upBias: 1.5,
+        spread: 0.2,
+        radius: 0.12,
+      });
+      this.spawnRing(x, z, 0.25, heavy ? 1.7 : 1.05, C_SILVER, 0.34, 0.085);
+      if (mid) {
+        this.spawnRing(x, z, 0.2, 1.45, C_GOLD, 0.42, 0.09);
+        this.risingMotes(x, z, 0.7, C_HOLY, 8);
+        this.spawnPointFlash(x, 0.9, z, C_GOLD_LIGHT, 1.2, 0.24);
+      } else if (heavy) {
+        this.dustBurst(x, z, 1.3, true);
+        this.spawnRing(x, z, 0.3, 2.2, C_DUST, 0.5, 0.08);
+      }
+      return;
+    }
+    if (type === 'witch_hunter' || type === 'cleric' || type === 'inquisitor') {
+      const boss = type === 'inquisitor';
+      // Gold holy burst + rising motes
+      this.emitBurst(x, 0.9, z, {
+        count: boss ? 34 : 15,
+        colors: [C_GOLD, C_HOLY, C_WHITE, C_GOLD_LIGHT],
+        speedMin: boss ? 2.4 : 1.4,
+        speedMax: boss ? 6.2 : 3.6,
+        sizeMin: 0.06,
+        sizeMax: boss ? 0.2 : 0.14,
+        lifeMin: 0.4,
+        lifeMax: boss ? 1.1 : 0.85,
+        gravity: 1.4,
+        drag: 0.972,
+        upBias: 1.2,
+        spread: 0.5,
+        radius: 0.2,
+      });
+      this.emitBurst(x, 0.5, z, {
+        count: boss ? 16 : 6,
+        colors: [C_INK, C_DUST, C_CRIMSON_DEEP],
+        speedMin: 1.0,
+        speedMax: 2.8,
+        sizeMin: 0.08,
+        sizeMax: 0.17,
+        lifeMin: 0.35,
+        lifeMax: 0.7,
+        gravity: -7,
+        drag: 0.985,
+        upBias: 1.2,
+        spread: 0.15,
+        radius: 0.18,
+      });
+      this.risingMotes(x, z, boss ? 2.6 : 0.9, C_GOLD, boss ? 18 : 9);
+      this.spawnRing(x, z, 0.25, boss ? 3.0 : 1.3, C_GOLD, boss ? 0.6 : 0.38, 0.09);
+      this.spawnRing(x, z, 0.2, boss ? 1.8 : 0.85, C_WHITE, boss ? 0.42 : 0.28, 0.095);
+      this.spawnPointFlash(x, 0.95, z, C_WHITE, boss ? 2.6 : 1.1, boss ? 0.34 : 0.22);
+      return;
+    }
+    if (type === 'torchbearer' || type === 'zealot') {
+      // Ember burst
+      this.emitBurst(x, 0.75, z, {
+        count: 13,
+        colors: [C_INK, C_CRIMSON_DEEP, C_CRIMSON],
+        speedMin: 1.2,
+        speedMax: 3.0,
+        sizeMin: 0.08,
+        sizeMax: 0.17,
+        lifeMin: 0.36,
+        lifeMax: 0.68,
+        gravity: -8,
+        drag: 0.985,
+        upBias: 1.2,
+        spread: 0.18,
+        radius: 0.16,
+      });
+      this.emitBurst(x, 0.8, z, {
+        count: 13,
+        colors: [C_ORANGE, C_EMBER, C_CRIMSON_HOT, C_FLAME_GOLD],
+        speedMin: 1.4,
+        speedMax: 4.0,
+        sizeMin: 0.05,
+        sizeMax: 0.12,
+        lifeMin: 0.3,
+        lifeMax: 0.68,
+        gravity: 2.2,
+        drag: 0.965,
+        upBias: 1.1,
+        spread: 0.6,
+        radius: 0.1,
+      });
+      this.spawnRing(x, z, 0.25, 1.0, C_ORANGE, 0.3, 0.085);
+      this.spawnPointFlash(x, 0.85, z, C_FLAME_GOLD, 0.9, 0.18);
+      return;
+    }
+    if (type === 'crystal' || type === 'arcane') {
+      // Violet arcane burst
+      this.emitBurst(x, 0.7, z, {
+        count: 16,
+        colors: [C_VIOLET, C_VIOLET_DEEP, C_CRIMSON_HOT, C_CRYSTAL_B, C_WHITE],
+        speedMin: 1.6,
+        speedMax: 4.2,
+        sizeMin: 0.06,
+        sizeMax: 0.16,
+        lifeMin: 0.35,
+        lifeMax: 0.8,
+        gravity: 0.6,
+        drag: 0.97,
+        upBias: 1.0,
+        spread: 0.5,
+        radius: 0.15,
+      });
+      this.spawnRing(x, z, 0.25, 1.35, C_VIOLET, 0.38, 0.085);
+      this.spawnPointFlash(x, 0.8, z, C_VIOLET, 1.2, 0.22);
+      return;
+    }
+    if (type === 'crossbowman') {
+      this.emitBurst(x, 0.6, z, {
+        count: 10,
+        colors: [C_INK, C_LEATHER, C_LEATHER, C_CRIMSON_DEEP],
+        speedMin: 1.3,
+        speedMax: 3.4,
+        sizeMin: 0.07,
+        sizeMax: 0.16,
+        lifeMin: 0.36,
+        lifeMax: 0.7,
+        gravity: -8.5,
+        drag: 0.985,
+        upBias: 1.2,
+        spread: 0.2,
+        radius: 0.16,
+      });
+      this.emitBurst(x, 0.75, z, {
+        count: 6,
+        colors: [C_WOOD, C_AMBER_SPARK, C_CRIMSON],
+        speedMin: 1.6,
+        speedMax: 3.6,
+        sizeMin: 0.05,
+        sizeMax: 0.11,
+        lifeMin: 0.28,
+        lifeMax: 0.55,
+        gravity: -6,
+        drag: 0.98,
+        upBias: 1.2,
+        spread: 0.3,
+        radius: 0.1,
+      });
+      this.spawnRing(x, z, 0.25, 1.0, C_AMBER_SPARK, 0.32, 0.08);
+      return;
+    }
+    // Default human (militia & anything unknown): ink + crimson splash
+    this.emitBurst(x, 0.55, z, {
+      count: 13,
+      colors: [C_INK, C_INK, C_CRIMSON_DEEP, C_CRIMSON, C_LEATHER],
+      speedMin: 1.2,
+      speedMax: 3.6,
+      sizeMin: 0.09,
+      sizeMax: 0.2,
+      lifeMin: 0.4,
+      lifeMax: 0.8,
+      gravity: -8.5,
+      drag: 0.985,
+      upBias: 1.3,
+      spread: 0.15,
+      radius: 0.18,
+    });
+    this.spawnRing(x, z, 0.25, 0.98, C_CRIMSON, 0.32, 0.08);
+  }
+
+  /** Sharp gold-white star flash for critical strikes. */
+  critBurst(x: number, z: number): void {
+    this.spawnPointFlash(x, 0.9, z, C_GOLD_LIGHT, 1.7, 0.22);
+    this.spawnRing(x, z, 0.22, 0.95, C_GOLD, 0.26, 0.1);
+    this.emitBurst(x, 0.85, z, {
+      count: 8,
+      colors: [C_WHITE_HOT, C_FLAME_GOLD, C_WHITE, C_GOLD_LIGHT],
+      speedMin: 3.0,
+      speedMax: 6.0,
+      sizeMin: 0.045,
+      sizeMax: 0.1,
+      lifeMin: 0.18,
+      lifeMax: 0.36,
+      gravity: -3,
+      drag: 0.965,
+      upBias: 0.4,
+      spread: 0.85,
+      radius: 0.05,
+    });
+  }
+
+  executeBurst(x: number, z: number): void {
+    this.spawnPointFlash(x, 0.8, z, C_CRIMSON_WHITE, 2.3, 0.26);
+    this.emitBurst(x, 0.8, z, {
+      count: 24,
+      colors: [C_WHITE_HOT, C_CRIMSON_HOT, C_CRIMSON, C_CRIMSON_WHITE, C_CRIMSON],
+      speedMin: 2.2,
+      speedMax: 6.0,
+      sizeMin: 0.07,
+      sizeMax: 0.19,
+      lifeMin: 0.3,
+      lifeMax: 0.74,
+      gravity: -6,
+      drag: 0.98,
+      upBias: 1.0,
+      spread: 0.05,
+      radius: 0.15,
+    });
+    this.risingMotes(x, z, 0.8, C_CRIMSON_HOT, 8);
+    this.spawnRing(x, z, 0.2, 1.55, C_WHITE, 0.36, 0.095);
+    this.spawnRing(x, z, 0.15, 0.95, C_CRIMSON, 0.5, 0.09);
+    this.spawnPopup('EXECUTE!', x, z, 'execute');
+  }
+
+  spawnBloodPopup(x: number, z: number, amount: number, tithe: boolean): void {
+    this.spawnPopup(`+${amount}`, x, z, 'blood');
+    if (tithe) this.spawnPopup('TITHE +40%', x + rand(-0.15, 0.15), z + 0.35, 'income');
+  }
+
+  gateImpact(x: number, z: number): void {
+    this.emitBurst(x, 0.95, z, { count: 12, colors: [C_WOOD, C_INK, C_AMBER_SPARK, C_AMBER_SPARK], speedMin: 1.4, speedMax: 3.8, sizeMin: 0.05, sizeMax: 0.13, lifeMin: 0.3, lifeMax: 0.65, gravity: -8, drag: 0.985, upBias: 1.4, spread: 0.2, radius: 0.45 });
+    this.spawnRing(x, z, 0.3, 1.35, C_AMBER_SPARK, 0.3, 0.09);
+    this.spawnPointFlash(x, 1.0, z, C_AMBER_SPARK, 1.2, 0.2);
+  }
+
+  cauldronExplosion(x: number, z: number, radius: number, colorKind: ProjectileState['colorKind'], branch: 'A' | 'B' | null): void {
+    const isTar = colorKind === 'tar';
+    const isMiasma = colorKind === 'miasma';
+    const mainColor = isTar ? C_TAR : isMiasma ? C_SCARLET : C_CRIMSON;
+    const hotColor = isTar ? C_VIOLET : isMiasma ? C_FLAME_GOLD : C_CRIMSON_HOT;
+    // Fiery core burst
+    this.emitBurst(x, 0.4, z, {
+      count: 20,
+      colors: isTar ? [C_TAR, C_VIOLET_DEEP, C_TAR, C_VIOLET] : isMiasma ? [C_SCARLET, C_ORANGE, C_CRIMSON, C_FLAME_GOLD] : [C_CRIMSON, C_CRIMSON_DEEP, C_CRIMSON_HOT, C_FLAME_GOLD],
+      speedMin: 1.6,
+      speedMax: 4.4,
+      sizeMin: 0.07,
+      sizeMax: 0.18,
+      lifeMin: 0.3,
+      lifeMax: 0.65,
+      gravity: -7,
+      drag: 0.978,
+      upBias: 1.6,
+      spread: 0.3,
+      radius: radius * 0.42,
+    });
+    // Slow droplets arcing outwards
+    this.emitBurst(x, 0.3, z, {
+      count: 12,
+      colors: [mainColor, hotColor, mainColor],
+      speedMin: 2.4,
+      speedMax: 5.2,
+      sizeMin: 0.06,
+      sizeMax: 0.13,
+      lifeMin: 0.4,
+      lifeMax: 0.8,
+      gravity: -10,
+      drag: 0.99,
+      upBias: 2.0,
+      spread: 0.35,
+      radius: 0.2,
+    });
+    this.spawnPointFlash(x, 0.5, z, hotColor, radius * 0.9, 0.24);
+    this.spawnRing(x, z, radius * 0.25, radius, mainColor, 0.34, 0.085);
+    this.spawnRing(x, z, radius * 0.15, radius * 0.74, hotColor, 0.48, 0.09);
+    this.spawnRing(x, z, radius * 0.1, radius * 0.45, C_WHITE, 0.26, 0.095);
+    if (branch === 'A' && isMiasma) {
+      this.risingMotes(x, z, radius * 0.6, C_FLAME_GOLD, 10);
+    }
+    if (branch === 'B' || isTar) {
+      // tar snare: central violet implosion ring
+      this.spawnRing(x, z, 1.35, 0.25, C_VIOLET, 0.45, 0.092);
+    }
+  }
+
+  dustBurst(x: number, z: number, radius = 0.9, big = false): void {
+    this.emitBurst(x, 0.2, z, {
+      count: big ? 34 : 15,
+      colors: [C_DUST, C_SMOKE, C_DUST, C_AMBER_SPARK],
+      speedMin: big ? 1.6 : 0.8,
+      speedMax: big ? 3.8 : 2.3,
+      sizeMin: 0.12,
+      sizeMax: big ? 0.36 : 0.25,
+      lifeMin: 0.45,
+      lifeMax: big ? 1.2 : 0.85,
+      gravity: 0.35,
+      drag: 0.965,
+      upBias: 0.7,
+      spread: 0.15,
+      radius,
+    });
+    if (big) {
+      // Heavy debris kicked up by new construction.
+      this.emitBurst(x, 0.3, z, {
+        count: 12,
+        colors: [C_WOOD, C_DUST, C_AMBER_SPARK],
+        speedMin: 2.0,
+        speedMax: 4.6,
+        sizeMin: 0.06,
+        sizeMax: 0.14,
+        lifeMin: 0.4,
+        lifeMax: 0.8,
+        gravity: -9,
+        drag: 0.985,
+        upBias: 1.6,
+        spread: 0.2,
+        radius: radius * 0.4,
+      });
+      this.spawnRing(x, z, radius * 0.4, radius * 1.9, C_AMBER_SPARK, 0.55, 0.088);
+    }
+    this.spawnRing(x, z, radius * 0.3, radius * (big ? 2.5 : 1.5), C_AMBER_SPARK, 0.45, 0.085);
+  }
+
+  spellMistCast(x: number, z: number, radius: number): void {
+    this.emitBurst(x, 0.3, z, { count: 30, colors: [C_CRIMSON, C_CRIMSON_DEEP, C_CRIMSON_HOT, C_CRIMSON_WHITE], speedMin: 1.2, speedMax: 3.8, sizeMin: 0.07, sizeMax: 0.16, lifeMin: 0.5, lifeMax: 1.1, gravity: 0.4, drag: 0.955, upBias: 0.5, spread: 0.1, radius: radius * 0.78 });
+    this.risingMotes(x, z, radius * 0.7, C_CRIMSON_HOT, 10);
+    this.spawnPointFlash(x, 0.35, z, C_CRIMSON, radius * 0.9, 0.35);
+    this.spawnRing(x, z, 0.4, radius, C_CRIMSON, 0.5, 0.095);
+    this.spawnRing(x, z, radius * 0.3, radius * 0.72, C_CRIMSON_HOT, 0.4, 0.096);
+    this.spawnRing(x, z, radius * 0.95, radius * 0.2, C_CRIMSON_DEEP, 0.6, 0.091);
+  }
+
+  spellSwoopCast(x: number, z: number, angle: number): void {
+    this.spawnSlash(x, z, angle);
+    const sinA = Math.sin(angle);
+    const cosA = Math.cos(angle);
+    // Glowing droplets flung along the crescent
+    for (let i = 0; i < 36; i++) {
+      const a = -1.05 + (i / 35) * 2.1;
+      const r = rand(0.85, 3.05);
+      const lx = Math.sin(a) * r;
+      const lz = Math.cos(a) * r;
+      const wx = x + lx * cosA + lz * sinA;
+      const wz = z - lx * sinA + lz * cosA;
+      this.emitParticle(wx, rand(0.15, 0.55), wz, rand(-0.35, 0.35), rand(0.6, 2.1), rand(-0.35, 0.35), rand(0.06, 0.14), rand(0.25, 0.6), Math.random() < 0.35 ? C_CRIMSON_HOT : Math.random() < 0.2 ? C_WHITE_HOT : C_CRIMSON, -2.5, 0.97);
+    }
+    this.risingMotes(x, z, 1.8, C_CRIMSON_HOT, 8);
+    this.spawnPointFlash(x, 0.5, z, C_CRIMSON_WHITE, 2.4, 0.22);
+    this.spawnRing(x, z, 0.5, 2.95, C_CRIMSON, 0.36, 0.092);
+    this.spawnRing(x, z, 0.3, 1.8, C_CRIMSON_HOT, 0.48, 0.095);
+  }
+
+  risingMotes(x: number, z: number, radius: number, color: THREE.Color, count = 8): void {
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = Math.sqrt(Math.random()) * radius;
+      this.emitParticle(x + Math.cos(a) * r, rand(0.1, 0.4), z + Math.sin(a) * r, rand(-0.12, 0.12), rand(0.55, 1.3), rand(-0.12, 0.12), rand(0.04, 0.085), rand(0.6, 1.25), color, 0.1, 0.99);
+    }
+  }
+
+  /* ================================================================ */
+  /* Studio Edition — pinned VFX additions                             */
+  /* ================================================================ */
 
   /**
-   * Angled crimson meteor streaking down from sky during Blood Eclipse
+   * Pooled jagged lightning arcs + node flashes + spark bursts.
+   * `heavy` = Tempest Coil (white-violet, thicker, double arcs); otherwise Gore Arc crimson.
    */
-  public spawnEclipseMeteor(
-    startX: number,
-    startZ: number,
-    targetX: number,
-    targetZ: number,
-    radius = 1.9
-  ): void {
-    const group = new THREE.Group();
-    const core = new THREE.Mesh(this.meteorCoreGeo, this.matOrange);
-    const tail = new THREE.Mesh(this.meteorTailGeo, this.matCrimson);
-    tail.position.z = -1.15;
-    core.userData.skipOutline = true;
-    tail.userData.skipOutline = true;
-    group.add(core, tail);
-
-    const start = new THREE.Vector3(startX, 11.5, startZ);
-    const end = new THREE.Vector3(targetX, 0.2, targetZ);
-    group.position.copy(start);
-    group.lookAt(end);
-    this.group.add(group);
-
-    // Subtle target telegraph ring
-    this.spawnRing(targetX, targetZ, radius * 0.9, PALETTE.torchFlame, 0.25);
-
-    this.meteors.push({
-      group,
-      start,
-      end,
-      life: 0,
-      maxLife: 0.24,
-      impactRadius: radius,
-      trailAccum: 0,
-    });
-  }
-
-  /**
-   * Coven Verdict: 12 giant obsidian coffin spikes + vertical light pillar + triple rune rings
-   */
-  public spawnVerdictNova(x: number, z: number, radius = 4.0): void {
-    const group = new THREE.Group();
-    group.position.set(x, 0, z);
-    const materials: THREE.Material[] = [];
-
-    const innerMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(PALETTE.prismCore).multiplyScalar(3.6),
-      transparent: true,
-      opacity: 0.92,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      toneMapped: false,
-    });
-    const outerMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(PALETTE.crimson).multiplyScalar(HDR.verdict),
-      transparent: true,
-      opacity: 0.72,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      toneMapped: false,
-    });
-    materials.push(innerMat, outerMat);
-
-    const pillarInner = new THREE.Mesh(this.pillarGeo, innerMat);
-    pillarInner.position.y = 8.0;
-    pillarInner.scale.set(0.7, 1, 0.7);
-    pillarInner.userData.skipOutline = true;
-
-    const pillarOuter = new THREE.Mesh(this.pillarGeo, outerMat);
-    pillarOuter.position.y = 8.0;
-    pillarOuter.scale.set(1.65, 1, 1.65);
-    pillarOuter.userData.skipOutline = true;
-
-    group.add(pillarOuter, pillarInner);
-
-    // 12 giant obsidian coffin spikes erupting outward in a majestic gothic crown
-    const spikes = new THREE.Group();
-    const count = 12;
-    for (let i = 0; i < count; i++) {
-      const ang = (i / count) * Math.PI * 2;
-      const dist = radius * 0.78;
-      const holder = new THREE.Group();
-      holder.position.set(Math.cos(ang) * dist, 0, Math.sin(ang) * dist);
-      holder.rotation.y = -ang;
-      const spike = new THREE.Mesh(
-        this.coffinSpikeGeo,
-        i % 2 === 0 ? this.matObsidian : this.matCrimson
-      );
-      spike.position.y = 1.45;
-      spike.rotation.z = -0.26;
-      holder.add(spike);
-      spikes.add(holder);
+  teslaZap(points: { x: number; y: number; z: number }[], heavy = false): void {
+    if (!points || points.length < 2) return;
+    const links = Math.min(points.length - 1, 7);
+    const color = heavy ? ARC_TEMPEST : ARC_GORE;
+    const core = heavy ? ARC_TEMPEST_CORE : ARC_GORE_CORE;
+    const width = heavy ? 0.095 : 0.07;
+    const life = heavy ? 0.24 : 0.18;
+    const jag = heavy ? 0.105 : 0.1;
+    const intensity = heavy ? 4.4 : 3.9;
+    for (let i = 0; i < links; i++) {
+      const a = points[i];
+      const b = points[i + 1];
+      this.spawnArc(a.x, a.y, a.z, b.x, b.y, b.z, life, width, jag, color, core, intensity);
+      if (heavy) {
+        // Second, thinner fork winding around the main bolt.
+        this.spawnArc(a.x, a.y + 0.05, a.z, b.x, b.y - 0.04, b.z, life * 0.82, width * 0.55, jag * 1.65, color, core, intensity * 0.8);
+      }
     }
-    group.add(spikes);
-    this.group.add(group);
-
-    this.verdicts.push({
-      group,
-      pillarInner,
-      pillarOuter,
-      spikes,
-      life: 0,
-      maxLife: 1.05,
-      materials,
-    });
-
-    // Triple expanding rune rings + golden blood-drain burst + heavy point light flash
-    this.spawnRing(x, z, radius * 1.15, PALETTE.crimsonBright, 0.55);
-    this.spawnRing(x, z, radius * 0.92, PALETTE.covenGold, 0.42);
-    this.spawnRing(x, z, radius * 0.65, PALETTE.prismCore, 0.3);
-    this.spawnBurst(x, 0.85, z, 28, 'gold', 6.5);
-    this.spawnBurst(x, 0.65, z, 22, 'crimson', 7.2);
-    // Rising golden drain orbs
-    for (let i = 0; i < 12; i++) {
-      const ang = Math.random() * Math.PI * 2;
-      const r = Math.random() * radius * 0.75;
-      this.spawnTrailDot(x + Math.cos(ang) * r, 0.6 + Math.random() * 1.4, z + Math.sin(ang) * r, 'gold', 1.45);
-    }
-    this.flashLight(x, 3.2, z, PALETTE.covenGold, 48, 22, 0.55);
-  }
-
-  public spawnBurst(
-    x: number,
-    y: number,
-    z: number,
-    count: number,
-    palette: 'crimson' | 'orange' | 'violet' | 'gold' | 'smoke' | 'death' | 'teal' | 'cyan',
-    speed = 4.2
-  ): void {
-    for (let i = 0; i < count; i++) {
-      if (this.particles.length > 380) break;
-      let mat = this.matCrimson;
-      if (palette === 'orange') mat = this.matOrange;
-      else if (palette === 'violet') mat = this.matViolet;
-      else if (palette === 'gold') mat = this.matGold;
-      else if (palette === 'teal') mat = this.matTeal;
-      else if (palette === 'cyan') mat = this.matCyan;
-      else if (palette === 'smoke') mat = this.matSmoke;
-      else if (palette === 'death')
-        mat = i % 3 === 0 ? this.matInk : i % 5 === 0 ? this.matWhiteHot : this.matCrimson;
-
-      const mesh = new THREE.Mesh(this.sparkGeo, mat);
-      mesh.position.set(x, y, z);
-      mesh.userData.skipOutline = true;
-      const scale0 = palette === 'smoke' ? 2.4 + Math.random() * 1.6 : 0.75 + Math.random() * 1.05;
-      mesh.scale.setScalar(scale0);
-      this.group.add(mesh);
-
-      const ang = Math.random() * Math.PI * 2;
-      const spd = speed * (0.35 + Math.random() * 0.9);
-      this.particles.push({
-        mesh,
-        vx: Math.cos(ang) * spd,
-        vy: palette === 'smoke' ? 1.8 + Math.random() * 1.8 : 2.2 + Math.random() * 3.4,
-        vz: Math.sin(ang) * spd,
-        life: 0,
-        maxLife: palette === 'smoke' ? 0.72 + Math.random() * 0.4 : 0.34 + Math.random() * 0.28,
-        gravity: palette === 'smoke' ? -0.35 : 9.8,
-        scale0,
+    // Node flashes + spark bursts
+    const nodeCount = Math.min(points.length, 8);
+    for (let i = 0; i < nodeCount; i++) {
+      const p = points[i];
+      const isMuzzle = i === 0;
+      this.spawnPointFlash(p.x, p.y, p.z, heavy ? C_ELECTRIC : C_CRIMSON_HOT, (isMuzzle ? 0.85 : 0.68) * (heavy ? 1.35 : 1), heavy ? 0.22 : 0.18);
+      this.emitBurst(p.x, p.y, p.z, {
+        count: isMuzzle ? 3 : heavy ? 5 : 4,
+        colors: heavy ? [C_ELECTRIC, C_WHITE, C_VIOLET, C_CRYSTAL] : [C_CRIMSON, C_CRIMSON_HOT, C_ORANGE, C_SCARLET],
+        speedMin: 1.2,
+        speedMax: heavy ? 4.0 : 3.2,
+        sizeMin: 0.045,
+        sizeMax: 0.11,
+        lifeMin: 0.16,
+        lifeMax: 0.36,
+        gravity: -2.5,
+        drag: 0.95,
+        upBias: 0.3,
+        spread: 0.75,
+        radius: 0.05,
       });
     }
   }
 
-  public spawnRing(
-    x: number,
-    z: number,
-    maxRadius: number,
-    color: number = PALETTE.crimson,
-    duration = 0.44
-  ): void {
-    const mat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(color).multiplyScalar(2.0),
-      transparent: true,
-      opacity: 0.9,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-      toneMapped: false,
+  /** Paladin absorb shield shatters: golden bubble pop, shards, rings. */
+  shieldBreak(x: number, z: number): void {
+    this.spawnBubbleFlash(x, z, true, 0.4);
+    this.spawnPointFlash(x, 0.88, z, C_GOLD_LIGHT, 2.2, 0.3);
+    this.emitBurst(x, 0.88, z, {
+      count: 22,
+      colors: [C_GOLD, C_HOLY, C_WHITE, C_SILVER, C_GOLD_LIGHT],
+      speedMin: 2.0,
+      speedMax: 5.0,
+      sizeMin: 0.055,
+      sizeMax: 0.15,
+      lifeMin: 0.35,
+      lifeMax: 0.75,
+      gravity: -6,
+      drag: 0.985,
+      upBias: 1.4,
+      spread: 0.6,
+      radius: 0.18,
     });
-    const mesh = new THREE.Mesh(this.ringGeo, mat);
-    mesh.position.set(x, 0.1, z);
-    mesh.scale.setScalar(0.2);
-    mesh.userData.skipOutline = true;
-    this.group.add(mesh);
-    this.rings.push({ mesh, life: 0, maxLife: duration, maxScale: maxRadius });
+    this.spawnRing(x, z, 0.3, 1.75, C_GOLD, 0.4, 0.1);
+    this.spawnRing(x, z, 0.2, 1.15, C_WHITE, 0.28, 0.105);
   }
 
-  /**
-   * Persistent fading dark crimson blood splatter decal on enemy kills (pool capped at 28)
-   */
-  public spawnBloodSplatter(x: number, z: number, scale = 1.0): void {
-    if (this.decals.length >= MAX_BLOOD_DECALS) {
-      const oldest = this.decals.shift()!;
-      this.group.remove(oldest.mesh);
-      oldest.mat.dispose();
-    }
-    const mat = new THREE.MeshBasicMaterial({
-      color: 0x4d0414,
-      transparent: true,
-      opacity: 0.72,
-      depthWrite: false,
-    });
-    const mesh = new THREE.Mesh(this.decalGeo, mat);
-    mesh.position.set(x, 0.045, z);
-    mesh.rotation.y = Math.random() * Math.PI * 2;
-    const sx = (0.75 + Math.random() * 0.65) * scale;
-    const sz = (0.65 + Math.random() * 0.7) * scale;
-    mesh.scale.set(sx, 1, sz);
-    mesh.userData.skipOutline = true;
-    this.group.add(mesh);
-    this.decals.push({ mesh, mat, life: 0, maxLife: 12.0 });
+  /** Paladin shield reforms after recharging: converging bubble + motes. */
+  shieldRecharge(x: number, z: number): void {
+    this.spawnBubbleFlash(x, z, false, 0.55);
+    this.spawnRing(x, z, 1.4, 0.45, C_GOLD, 0.5, 0.1);
+    this.risingMotes(x, z, 0.7, C_GOLD, 10);
+    this.risingMotes(x, z, 0.45, C_HOLY, 5);
+    this.spawnPointFlash(x, 0.88, z, C_HOLY, 1.1, 0.3);
   }
 
-  /**
-   * Upgraded triple-layered Hades-style Crimson Swoop slash ribbons
-   */
-  public spawnCrimsonSlash(x: number, z: number, angle: number): void {
-    // Layer 1: Primary wide sweeping crimson crescent
-    const mat1 = createCrimsonSlashMaterial();
-    const m1 = new THREE.Mesh(this.slashGeo, mat1);
-    m1.position.set(x, 0.78, z);
-    m1.rotation.y = -angle;
-    m1.userData.skipOutline = true;
-    this.group.add(m1);
-    this.slashes.push({ mesh: m1, mat: mat1, life: 0, maxLife: 0.48 });
-
-    // Layer 2: Crossed white-hot leading edge echo
-    const mat2 = createCrimsonSlashMaterial();
-    const m2 = new THREE.Mesh(this.slashGeo, mat2);
-    m2.position.set(x, 1.08, z);
-    m2.rotation.y = -angle + 0.16;
-    m2.scale.set(0.92, 1, 0.72);
-    m2.userData.skipOutline = true;
-    this.group.add(m2);
-    this.slashes.push({ mesh: m2, mat: mat2, life: -0.05, maxLife: 0.42 });
-
-    // Layer 3: Ink-black speed echo blade trailing beneath
-    const inkMat = new THREE.MeshBasicMaterial({
-      color: PALETTE.ink,
-      transparent: true,
-      opacity: 0.72,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const m3 = new THREE.Mesh(this.slashGeo, inkMat);
-    m3.position.set(x, 0.62, z);
-    m3.rotation.y = -angle - 0.12;
-    m3.scale.set(1.04, 1, 0.85);
-    m3.userData.skipOutline = true;
-    this.group.add(m3);
-    this.inkSlashes.push({ mesh: m3, mat: inkMat, life: 0, maxLife: 0.36 });
-
-    this.spawnBurst(x, 0.75, z, 32, 'crimson', 6.4);
-    this.spawnBurst(x, 0.9, z, 10, 'gold', 5.0);
-    this.spawnRing(x, z, 4.1, PALETTE.crimsonBright, 0.38);
-    this.spawnRing(x, z, 2.7, PALETTE.covenGold, 0.28);
-    this.flashLight(x, 1.5, z, PALETTE.crimson, 36, 16, 0.3);
-  }
-
-  public spawnFloatingText(
-    x: number,
-    y: number,
-    z: number,
-    text: string,
-    color = '#ffd66b',
-    large = false
-  ): void {
-    const el = document.createElement('div');
-    el.className = large ? 'float-text float-text-lg' : 'float-text';
-    el.textContent = text;
-    el.style.color = color;
-    this.floatRoot.appendChild(el);
-    this.floaters.push({
-      el,
-      worldPos: new THREE.Vector3(x, y, z),
-      vy: large ? 2.0 : 1.45,
-      life: 0,
-      maxLife: large ? 1.2 : 0.85,
+  /** Zealot death-burst: red-orange shockwave ring + rising embers. */
+  enemyHastePulse(x: number, z: number, radius: number): void {
+    const r = Math.max(0.8, radius || 1);
+    this.spawnRing(x, z, 0.25, r, C_SCARLET, 0.5, 0.1);
+    this.spawnRing(x, z, 0.2, r * 0.64, C_CRIMSON_HOT, 0.42, 0.104);
+    this.spawnPointFlash(x, 0.75, z, C_CRIMSON_HOT, 1.7, 0.26);
+    this.emitBurst(x, 0.45, z, {
+      count: 16,
+      colors: [C_SCARLET, C_ORANGE, C_CRIMSON_HOT, C_CRIMSON],
+      speedMin: 1.2,
+      speedMax: 3.6,
+      sizeMin: 0.055,
+      sizeMax: 0.13,
+      lifeMin: 0.42,
+      lifeMax: 0.85,
+      gravity: 2.0,
+      drag: 0.965,
+      upBias: 1.6,
+      spread: 0.55,
+      radius: r * 0.3,
     });
   }
 
-  public syncGroundZones(zones: GroundZoneEntity[], time: number, dt: number): void {
-    const activeIds = new Set<number>();
-    for (const z of zones) {
-      activeIds.add(z.id);
-      let entry = this.zoneMeshes.get(z.id);
-      if (!entry) {
-        const group = new THREE.Group();
-        const isTar = z.kind === 'tar';
-        const isMiasma = z.kind === 'miasma';
-        const isScorch = z.kind === 'scorch';
-        const isEclipse = z.kind === 'blood_eclipse';
-
-        const mat = createGroundMistMaterial(
-          isScorch
-            ? 0xff5a1f
-            : isEclipse
-            ? PALETTE.crimson
-            : isTar
-            ? PALETTE.clottingViolet
-            : isMiasma
-            ? 0xff451a
-            : PALETTE.crimson,
-          isScorch
-            ? 0x160c0e
-            : isEclipse
-            ? 0x2a030f
-            : isTar
-            ? PALETTE.clottingDark
-            : isMiasma
-            ? 0x6b0c0c
-            : 0x450516
-        );
-        const mesh = new THREE.Mesh(this.zoneGeo, mat);
-        mesh.position.set(z.x, isScorch ? 0.05 : 0.08, z.z);
-        mesh.scale.set(z.radius, 1, z.radius);
-        mesh.userData.skipOutline = true;
-        group.add(mesh);
-
-        entry = { group, mesh, mat, moteTimer: 0, kind: z.kind };
-
-        // Blood Mist: layered dual counter-rotating vortex decal + 3D drifting mist puff spheres
-        if (z.kind === 'blood_mist') {
-          const mat2 = createGroundMistMaterial(PALETTE.crimsonBright, 0x3b0414);
-          const mesh2 = new THREE.Mesh(this.zoneGeo, mat2);
-          mesh2.position.set(z.x, 0.14, z.z);
-          mesh2.scale.set(z.radius * 0.84, 1, z.radius * 0.84);
-          mesh2.userData.skipOutline = true;
-          group.add(mesh2);
-          entry.mesh2 = mesh2;
-          entry.mat2 = mat2;
-
-          const puffs: MistPuff[] = [];
-          const puffCount = 8;
-          for (let i = 0; i < puffCount; i++) {
-            const ang = (i / puffCount) * Math.PI * 2;
-            const dist = (0.35 + (i % 3) * 0.22) * z.radius;
-            const pm = new THREE.Mesh(this.mistPuffGeo, this.matMistPuff);
-            const ps = 0.85 + Math.random() * 0.7;
-            pm.scale.set(ps * 1.4, ps * 0.55, ps * 1.3);
-            const bx = z.x + Math.cos(ang) * dist;
-            const bz = z.z + Math.sin(ang) * dist;
-            const by = 0.55 + Math.random() * 0.45;
-            pm.position.set(bx, by, bz);
-            pm.userData.skipOutline = true;
-            group.add(pm);
-            puffs.push({ mesh: pm, baseX: bx, baseZ: bz, baseY: by, phase: i * 1.17, driftRadius: 0.45 });
-          }
-          entry.puffs = puffs;
-        }
-
-        // Blood Eclipse: floating giant pulsing crimson Blood Moon sigil ring at y = 5.5
-        if (isEclipse) {
-          const eclipseGroup = new THREE.Group();
-          eclipseGroup.position.set(z.x, 5.5, z.z);
-
-          const moonDiscMat = new THREE.MeshBasicMaterial({
-            color: new THREE.Color(0x2a050d),
-            transparent: true,
-            opacity: 0.82,
-            side: THREE.DoubleSide,
-            depthWrite: false,
-          });
-          const moonRimMat = new THREE.MeshBasicMaterial({
-            color: new THREE.Color(PALETTE.crimson).multiplyScalar(HDR.eclipse),
-            transparent: true,
-            opacity: 0.95,
-            side: THREE.DoubleSide,
-            blending: THREE.AdditiveBlending,
-            depthWrite: false,
-            toneMapped: false,
-          });
-          const moonOuterMat = new THREE.MeshBasicMaterial({
-            color: new THREE.Color(PALETTE.covenGold).multiplyScalar(2.2),
-            transparent: true,
-            opacity: 0.85,
-            side: THREE.DoubleSide,
-            blending: THREE.AdditiveBlending,
-            depthWrite: false,
-            toneMapped: false,
-          });
-
-          const disc = new THREE.Mesh(this.moonDiscGeo, moonDiscMat);
-          const rim = new THREE.Mesh(this.moonRingGeo, moonRimMat);
-          const outer = new THREE.Mesh(this.moonOuterGeo, moonOuterMat);
-          disc.userData.skipOutline = true;
-          rim.userData.skipOutline = true;
-          outer.userData.skipOutline = true;
-
-          eclipseGroup.add(disc, rim, outer);
-          group.add(eclipseGroup);
-          entry.eclipseGroup = eclipseGroup;
-          entry.eclipseMats = [moonDiscMat, moonRimMat, moonOuterMat];
-        }
-
-        this.group.add(group);
-        this.zoneMeshes.set(z.id, entry);
-      }
-
-      entry.mat.uniforms.uTime.value = z.kind === 'scorch' ? 0.5 : time;
-      const remain = Math.max(0, z.duration - z.elapsed);
-      const fadeIn = Math.min(1, z.elapsed / 0.22);
-      const fadeOut = Math.min(1, remain / (z.kind === 'scorch' ? 1.4 : 0.55));
-      const baseOpacity = z.kind === 'scorch' ? 0.65 : 0.8;
-      entry.mat.uniforms.uOpacity.value = baseOpacity * fadeIn * fadeOut;
-
-      if (entry.mesh2 && entry.mat2) {
-        entry.mesh2.rotation.y = -time * 0.65;
-        entry.mat2.uniforms.uTime.value = -time * 1.15;
-        entry.mat2.uniforms.uOpacity.value = 0.5 * fadeIn * fadeOut;
-      }
-
-      if (entry.puffs) {
-        for (const puff of entry.puffs) {
-          puff.mesh.position.x = puff.baseX + Math.sin(time * 0.9 + puff.phase) * puff.driftRadius;
-          puff.mesh.position.z = puff.baseZ + Math.cos(time * 0.78 + puff.phase) * puff.driftRadius;
-          puff.mesh.position.y = puff.baseY + Math.sin(time * 1.4 + puff.phase) * 0.16;
-          puff.mesh.visible = fadeIn * fadeOut > 0.08;
-        }
-      }
-
-      if (entry.eclipseGroup && entry.eclipseMats) {
-        const pulse = 1 + Math.sin(time * 7.5) * 0.06;
-        entry.eclipseGroup.scale.setScalar((0.6 + 0.4 * fadeIn) * pulse);
-        entry.eclipseGroup.rotation.y += dt * 0.9;
-        entry.eclipseMats.forEach((m, idx) => {
-          (m as THREE.MeshBasicMaterial).opacity = (idx === 0 ? 0.78 : 0.92) * fadeIn * fadeOut;
-        });
-      }
-
-      // Ambient rising vortex motes / embers inside active zones
-      if (z.kind !== 'scorch') {
-        entry.moteTimer += dt;
-        const interval = z.kind === 'blood_mist' ? 0.11 : 0.14;
-        if (entry.moteTimer > interval) {
-          entry.moteTimer = 0;
-          const ang = Math.random() * Math.PI * 2;
-          const rad = Math.random() * z.radius * 0.84;
-          const pal =
-            z.kind === 'tar'
-              ? 'violet'
-              : z.kind === 'miasma' || z.kind === 'blood_eclipse'
-              ? 'orange'
-              : 'crimson';
-          this.spawnTrailDot(
-            z.x + Math.cos(ang) * rad,
-            z.kind === 'blood_eclipse' ? 0.35 + Math.random() * 0.8 : 0.22,
-            z.z + Math.sin(ang) * rad,
-            pal,
-            z.kind === 'blood_mist' ? 1.0 : 0.85
-          );
-        }
-      }
+  /** Crossbow bolt / Inquisitor smite: tracer arc from the attacker into a tower + overload flash. */
+  towerDisabled(x: number, z: number, fromX: number, fromZ: number, source: 'crossbow' | 'inquisitor'): void {
+    const heavy = source === 'inquisitor';
+    const ax = fromX;
+    const ay = heavy ? 1.45 : 1.05;
+    const az = fromZ;
+    const bx = x;
+    const by = 1.95;
+    const bz = z;
+    if (heavy) {
+      this.spawnArc(ax, ay, az, bx, by, bz, 0.32, 0.12, 0.11, ARC_HOLY, ARC_TEMPEST_CORE, 4.6);
+      this.spawnArc(ax, ay + 0.25, az, bx, by + 0.1, bz, 0.26, 0.055, 0.2, ARC_HOLY, WHITE_CORE, 4.0);
+    } else {
+      this.spawnArc(ax, ay, az, bx, by, bz, 0.17, 0.05, 0.045, ARC_GOLD, WHITE_CORE, 3.8);
     }
+    this.spawnPointFlash(x, 2.0, z, heavy ? C_HOLY : C_GOLD_LIGHT, heavy ? 2.1 : 1.25, heavy ? 0.32 : 0.22);
+    this.emitBurst(x, 2.0, z, {
+      count: heavy ? 16 : 9,
+      colors: heavy ? [C_HOLY, C_GOLD, C_WHITE, C_VIOLET] : [C_GOLD, C_AMBER_SPARK, C_WHITE, C_ELECTRIC],
+      speedMin: 1.6,
+      speedMax: heavy ? 5.0 : 3.6,
+      sizeMin: 0.045,
+      sizeMax: 0.11,
+      lifeMin: 0.25,
+      lifeMax: 0.55,
+      gravity: -4,
+      drag: 0.97,
+      upBias: 0.6,
+      spread: 0.7,
+      radius: 0.12,
+    });
+    this.spawnRing(x, z, 0.3, heavy ? 1.9 : 1.3, heavy ? C_HOLY : C_GOLD, heavy ? 0.46 : 0.36, 0.095);
+    this.spawnRing(x, z, 0.2, 1.0, C_VIOLET, 0.55, 0.09);
+  }
 
-    for (const [id, entry] of this.zoneMeshes.entries()) {
-      if (!activeIds.has(id)) {
-        this.group.remove(entry.group);
-        entry.mat.dispose();
-        entry.mat2?.dispose();
-        entry.eclipseMats?.forEach((m) => m.dispose());
-        this.zoneMeshes.delete(id);
-      }
+  /** Grand Inquisitor enters the field: golden-crimson shockwave, motes & flash. */
+  bossSpawn(x: number, z: number): void {
+    this.spawnRing(x, z, 0.5, 4.6, C_GOLD, 0.72, 0.1);
+    this.spawnRing(x, z, 0.35, 3.0, C_CRIMSON, 0.6, 0.105);
+    this.spawnRing(x, z, 0.2, 1.7, C_WHITE, 0.42, 0.11);
+    this.spawnPointFlash(x, 1.15, z, C_GOLD_LIGHT, 3.4, 0.42);
+    this.risingMotes(x, z, 2.4, C_GOLD, 18);
+    this.risingMotes(x, z, 1.6, C_HOLY, 10);
+    this.emitBurst(x, 0.7, z, {
+      count: 28,
+      colors: [C_GOLD, C_HOLY, C_WHITE, C_CRIMSON, C_CRIMSON_HOT],
+      speedMin: 2.2,
+      speedMax: 6.0,
+      sizeMin: 0.06,
+      sizeMax: 0.18,
+      lifeMin: 0.45,
+      lifeMax: 1.0,
+      gravity: 1.8,
+      drag: 0.965,
+      upBias: 1.2,
+      spread: 0.8,
+      radius: 0.5,
+    });
+    this.emitBurst(x, 0.25, z, {
+      count: 12,
+      colors: [C_DUST, C_SMOKE, C_DUST, C_AMBER_SPARK],
+      speedMin: 1.4,
+      speedMax: 3.6,
+      sizeMin: 0.14,
+      sizeMax: 0.3,
+      lifeMin: 0.5,
+      lifeMax: 1.0,
+      gravity: 0.3,
+      drag: 0.965,
+      upBias: 0.5,
+      spread: 0.15,
+      radius: 1.4,
+    });
+  }
+
+  /** Grand Inquisitor falls: multi-ring nova, gold/crimson/ink eruption, flood of motes. */
+  bossDeath(x: number, z: number): void {
+    this.spawnPointFlash(x, 1.1, z, C_WHITE_HOT, 4.2, 0.5);
+    this.spawnPointFlash(x, 1.6, z, C_CRIMSON_WHITE, 3.0, 0.75);
+    this.spawnRing(x, z, 0.4, 5.4, C_WHITE, 0.6, 0.1);
+    this.spawnRing(x, z, 0.4, 4.7, C_CRIMSON, 0.78, 0.105);
+    this.spawnRing(x, z, 0.3, 3.6, C_GOLD, 0.95, 0.11);
+    this.spawnRing(x, z, 0.25, 2.4, C_CRIMSON_HOT, 0.65, 0.115);
+    this.spawnRing(x, z, 0.2, 1.6, C_WHITE, 0.45, 0.12);
+    this.risingMotes(x, z, 3.2, C_GOLD, 22);
+    this.risingMotes(x, z, 2.4, C_HOLY, 14);
+    this.risingMotes(x, z, 2.0, C_CRIMSON_HOT, 12);
+    this.risingMotes(x, z, 2.8, C_CRIMSON, 10);
+    this.emitBurst(x, 0.9, z, {
+      count: 44,
+      colors: [C_GOLD, C_HOLY, C_WHITE, C_CRIMSON, C_CRIMSON_HOT, C_CRIMSON_WHITE],
+      speedMin: 2.6,
+      speedMax: 7.6,
+      sizeMin: 0.07,
+      sizeMax: 0.22,
+      lifeMin: 0.5,
+      lifeMax: 1.25,
+      gravity: 1.4,
+      drag: 0.966,
+      upBias: 1.3,
+      spread: 0.95,
+      radius: 0.6,
+    });
+    this.emitBurst(x, 0.5, z, {
+      count: 22,
+      colors: [C_INK, C_SMOKE, C_DUST, C_CRIMSON_DEEP],
+      speedMin: 1.6,
+      speedMax: 4.6,
+      sizeMin: 0.12,
+      sizeMax: 0.28,
+      lifeMin: 0.55,
+      lifeMax: 1.25,
+      gravity: -1.5,
+      drag: 0.97,
+      upBias: 1.2,
+      spread: 0.4,
+      radius: 0.5,
+    });
+  }
+
+  /** Furnace firing tick: pooled flame jet cone (branch-coloured) + flying fire/ash motes. */
+  flamePulse(towerId: string, x: number, z: number, angle: number, branch: TowerBranch | null): void {
+    const def = branch ? getTowerLevelDef('furnace', 3, branch) : TOWERS.furnace.levels.lv2;
+    const len = (def.range ?? 3.4) * (0.95 + Math.random() * 0.1);
+    const rad = len * (0.3 + Math.random() * 0.04);
+    const f = this.flames[this.flameCursor];
+    this.flameCursor = (this.flameCursor + 1) % this.flames.length;
+    f.active = true;
+    f.age = 0;
+    f.life = 0.34;
+    f.seed = Math.random() * 10;
+    f.len = len;
+    f.rad = rad;
+    const jitter = Math.sin(hashString(towerId) * 0.017 + this.clock * 13.0) * 0.045;
+    f.mesh.position.set(x, 0.9, z);
+    f.mesh.rotation.set(0, angle + jitter, 0);
+    f.mesh.scale.set(rad * 0.72, rad * 0.72, len * 0.84);
+    f.mesh.visible = true;
+    const u = f.mat.uniforms;
+    if (branch === 'B') {
+      u.uColor.value.copy(ASH_BODY);
+      u.uCore.value.copy(ASH_HOT);
+      u.uIntensity.value = 1.6;
+    } else if (branch === 'A') {
+      u.uColor.value.copy(FLAME_WILD_BODY);
+      u.uCore.value.copy(FLAME_WILD_HOT);
+      u.uIntensity.value = 2.5;
+    } else {
+      u.uColor.value.copy(FLAME_BODY);
+      u.uCore.value.copy(FLAME_HOT);
+      u.uIntensity.value = 2.15;
+    }
+    u.uSeed.value = f.seed;
+    u.uOpacity.value = 0.92;
+    u.uTime.value = this.clock;
+
+    // Flying flame / ash motes streaming out of the nozzle.
+    const dirX = Math.sin(angle);
+    const dirZ = Math.cos(angle);
+    const isAsh = branch === 'B';
+    const cols = isAsh ? ASH_COLORS : branch === 'A' ? WILD_FIRE_COLORS : FIRE_COLORS;
+    const n = isAsh ? 4 : 5;
+    for (let i = 0; i < n; i++) {
+      const a = angle + rand(-0.34, 0.34);
+      const sp = rand(2.6, 5.2) * (len / 3.6);
+      const c = cols[Math.floor(Math.random() * cols.length)];
+      this.emitParticle(
+        x + dirX * 0.3 + rand(-0.12, 0.12),
+        0.92 + rand(-0.12, 0.12),
+        z + dirZ * 0.3 + rand(-0.12, 0.12),
+        Math.sin(a) * sp,
+        rand(0.35, 1.35),
+        Math.cos(a) * sp,
+        rand(0.09, 0.2),
+        rand(0.26, 0.44),
+        c,
+        1.5,
+        0.92,
+      );
     }
   }
 
-  public update(dt: number): void {
-    // Transient point light flashes
-    for (const l of this.lightPool) {
-      if (!l.active) continue;
-      l.life += dt;
-      if (l.life >= l.maxLife) {
-        l.active = false;
-        l.light.visible = false;
-        l.light.intensity = 0;
-        continue;
-      }
-      const t = l.life / l.maxLife;
-      l.light.intensity = l.peakIntensity * Math.pow(1 - t, 2);
-    }
+  /** Blood Nova: massive crimson shockwave disc + rings + radial scorch streaks. */
+  spellNovaCast(x: number, z: number, radius: number): void {
+    const r = Math.max(1.2, radius || 3.6);
+    const n = this.novas[this.novaCursor];
+    this.novaCursor = (this.novaCursor + 1) % this.novas.length;
+    n.active = true;
+    n.age = 0;
+    n.life = 0.95;
+    n.mesh.position.set(x, 0.115, z);
+    const s = (r * 2) / 0.94;
+    n.mesh.scale.set(s, 1, s);
+    n.mesh.visible = true;
+    n.mat.uniforms.uProgress.value = 0.04;
+    n.mat.uniforms.uOpacity.value = 1;
+    n.mat.uniforms.uTime.value = this.clock;
+    n.mat.uniforms.uColor.value.setRGB(1.0, 0.12, 0.24);
+    n.mat.uniforms.uCore.value.setRGB(1.0, 0.88, 0.72);
 
-    // Particles
-    for (let i = this.particles.length - 1; i >= 0; i--) {
-      const p = this.particles[i];
-      p.life += dt;
-      if (p.life >= p.maxLife) {
-        this.group.remove(p.mesh);
-        this.particles.splice(i, 1);
-        continue;
-      }
-      p.vy -= p.gravity * dt;
-      p.mesh.position.x += p.vx * dt;
-      p.mesh.position.y = Math.max(0.05, p.mesh.position.y + p.vy * dt);
-      p.mesh.position.z += p.vz * dt;
-      const t = p.life / p.maxLife;
-      p.mesh.scale.setScalar(p.scale0 * (1 - t * 0.88));
-      p.mesh.rotation.x += dt * 4.5;
-      p.mesh.rotation.y += dt * 5.2;
+    this.spawnRing(x, z, 0.3, r * 1.02, C_CRIMSON, 0.52, 0.1);
+    this.spawnRing(x, z, 0.2, r * 0.72, C_CRIMSON_HOT, 0.42, 0.105);
+    this.spawnRing(x, z, 0.15, r * 0.45, C_WHITE, 0.34, 0.11);
+    this.spawnPointFlash(x, 0.8, z, C_CRIMSON_WHITE, r * 0.72, 0.32);
+    this.risingMotes(x, z, r * 0.85, C_CRIMSON_HOT, 16);
+    this.risingMotes(x, z, r * 0.5, C_CRIMSON_WHITE, 8);
+    this.emitBurst(x, 0.65, z, {
+      count: 36,
+      colors: [C_CRIMSON, C_CRIMSON_HOT, C_WHITE, C_CRIMSON_DEEP, C_SCARLET],
+      speedMin: 2.0,
+      speedMax: 6.6,
+      sizeMin: 0.07,
+      sizeMax: 0.19,
+      lifeMin: 0.38,
+      lifeMax: 0.92,
+      gravity: 2.0,
+      drag: 0.955,
+      upBias: 0.9,
+      spread: 0.95,
+      radius: 0.45,
+    });
+    // Radial scorch streaks racing along the ground.
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2 + rand(-0.1, 0.1);
+      const r0 = r * rand(0.3, 0.6);
+      const sp = rand(2.6, 4.8);
+      this.emitParticle(x + Math.cos(a) * r0, rand(0.1, 0.26), z + Math.sin(a) * r0, Math.cos(a) * sp, rand(0.25, 0.8), Math.sin(a) * sp, rand(0.07, 0.15), rand(0.3, 0.56), i % 3 === 0 ? C_WHITE_HOT : C_CRIMSON, 0.6, 0.93);
     }
+  }
 
-    // Expanding shockwave rings
-    for (let i = this.rings.length - 1; i >= 0; i--) {
-      const r = this.rings[i];
-      r.life += dt;
-      if (r.life >= r.maxLife) {
-        this.group.remove(r.mesh);
-        (r.mesh.material as THREE.Material).dispose();
-        this.rings.splice(i, 1);
-        continue;
-      }
-      const t = r.life / r.maxLife;
-      const ease = 1 - Math.pow(1 - t, 3);
-      r.mesh.scale.setScalar(0.2 + r.maxScale * ease);
-      (r.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - t) * 0.88;
-    }
+  /** Blood Moon: rotating procedural moon sigil over the field + gold/crimson eruption. */
+  spellBloodMoonCast(x: number, z: number): void {
+    const s = this.sigils[this.sigilCursor];
+    this.sigilCursor = (this.sigilCursor + 1) % this.sigils.length;
+    s.active = true;
+    s.age = 0;
+    s.life = 2.5;
+    s.base = 9.4;
+    s.mesh.position.set(x, 2.75, z);
+    s.mesh.rotation.y = 0;
+    s.mesh.scale.set(s.base * 0.58, 1, s.base * 0.58);
+    s.mesh.visible = true;
+    s.mat.uniforms.uOpacity.value = 0;
+    s.mat.uniforms.uTime.value = this.clock;
 
-    // Construction & upgrade rising rune pillars
-    for (let i = this.pillars.length - 1; i >= 0; i--) {
-      const p = this.pillars[i];
-      p.life += dt;
-      if (p.life >= p.maxLife) {
-        this.group.remove(p.mesh);
-        p.mat.dispose();
-        this.pillars.splice(i, 1);
-        continue;
-      }
-      const u = p.life / p.maxLife;
-      const s = 0.85 + u * 0.55;
-      p.mesh.scale.set(s, 1 - u * 0.35, s);
-      p.mat.opacity = 0.72 * Math.pow(1 - u, 1.8);
-    }
+    this.spawnRing(x, z, 0.4, 4.7, C_GOLD, 0.9, 0.1);
+    this.spawnRing(x, z, 0.3, 3.1, C_CRIMSON, 0.75, 0.105);
+    this.spawnRing(x, z, 0.2, 1.9, C_CRIMSON_HOT, 0.55, 0.11);
+    this.spawnPointFlash(x, 3.2, z, C_GOLD_LIGHT, 4.0, 0.7);
+    this.risingMotes(x, z, 2.3, C_GOLD, 16);
+    this.risingMotes(x, z, 1.8, C_CRIMSON_HOT, 12);
+    this.risingMotes(x, z, 1.2, C_HOLY, 8);
+    this.emitBurst(x, 0.8, z, {
+      count: 30,
+      colors: [C_CRIMSON, C_GOLD, C_CRIMSON_HOT, C_WHITE, C_GOLD_LIGHT, C_SCARLET],
+      speedMin: 1.6,
+      speedMax: 5.0,
+      sizeMin: 0.06,
+      sizeMax: 0.18,
+      lifeMin: 0.55,
+      lifeMax: 1.35,
+      gravity: 1.7,
+      drag: 0.965,
+      upBias: 1.4,
+      spread: 0.75,
+      radius: 1.2,
+    });
+  }
 
-    // Rail-lance beams
-    for (let i = this.beams.length - 1; i >= 0; i--) {
-      const b = this.beams[i];
-      b.life += dt;
-      if (b.life >= b.maxLife) {
-        this.group.remove(b.mesh);
-        (b.mesh.material as THREE.Material).dispose();
-        this.beams.splice(i, 1);
-        continue;
-      }
-      const t = b.life / b.maxLife;
-      b.mesh.scale.x = 1.45 * (1 - t);
-      b.mesh.scale.y = 1.45 * (1 - t);
-      (b.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - t) * 0.92;
-    }
+  /* ================================================================ */
+  /* Weather field + Blood Moon overlay                                */
+  /* ================================================================ */
 
-    // Jagged lightning segments
-    for (let i = this.lightning.length - 1; i >= 0; i--) {
-      const l = this.lightning[i];
-      l.life += dt;
-      if (l.life >= l.maxLife) {
-        this.group.remove(l.mesh);
-        l.mat.dispose();
-        this.lightning.splice(i, 1);
-        continue;
-      }
-      const t = l.life / l.maxLife;
-      l.mat.opacity = (1 - t) * 0.98;
-      const flicker = 0.85 + Math.sin(l.life * 80) * 0.25;
-      l.mesh.scale.x *= 0.94;
-      l.mesh.scale.y *= 0.94;
-      l.mat.opacity *= flicker;
-    }
+  /** Switch the drifting ambient particle field (fireflies, embers, leaves, mist, snow, ash). */
+  setWeather(kind: WeatherKind): void {
+    const spec = WEATHER_SPEC[kind] ?? WEATHER_SPEC.fireflies;
+    if (this.weatherKind === kind && this.weatherCount > 0) return;
+    this.weatherKind = kind;
+    this.weatherCount = spec.count;
+    this.weatherGeo.setDrawRange(0, spec.count);
+    const u = this.weatherMat.uniforms;
+    u.uMode.value = spec.mode;
+    u.uColorA.value.setRGB(spec.colorA[0], spec.colorA[1], spec.colorA[2]);
+    u.uColorB.value.setRGB(spec.colorB[0], spec.colorB[1], spec.colorB[2]);
+    u.uYRange.value.set(spec.yMin, spec.yMax);
+    u.uOpacity.value = 1;
+    u.uIntensity.value = 1;
 
-    // Animated erupting Bone Spikes (0.09s violent rise, 0.28s hold, 0.45s smooth retract)
-    for (let i = this.boneSpikes.length - 1; i >= 0; i--) {
-      const b = this.boneSpikes[i];
-      b.life += dt;
-      if (b.life >= b.maxLife) {
-        this.group.remove(b.group);
-        this.boneSpikes.splice(i, 1);
-        continue;
-      }
-      let sy: number;
-      if (b.life < 0.09) {
-        const u = b.life / 0.09;
-        sy = 1 - Math.pow(1 - u, 3);
-      } else if (b.life < 0.37) {
-        sy = 1.0;
+    this.updateWeatherFocus();
+    const half = this.weatherHalf;
+    const fx = this.weatherFocusX;
+    const fz = this.weatherFocusZ;
+    const mode = spec.mode;
+    for (let i = 0; i < spec.count; i++) {
+      const i3 = i * 3;
+      const i4 = i * 4;
+      this.weatherData[i4] = rand(spec.sizeMin, spec.sizeMax);
+      this.weatherData[i4 + 1] = Math.random();
+      this.weatherData[i4 + 2] = rand(spec.alphaMin, spec.alphaMax);
+      this.weatherData[i4 + 3] = 0;
+      this.weatherPhase[i] = Math.random() * Math.PI * 2;
+      let y = rand(spec.yMin, spec.yMax);
+      let vx = 0;
+      let vy = 0;
+      let vz = 0;
+      if (mode === 0) {
+        // Fireflies: slow wanderers with a mean hover height stored in vy.
+        vx = rand(-0.24, 0.24);
+        vz = rand(-0.24, 0.24);
+        vy = rand(spec.yMin + 0.3, spec.yMax - 0.3);
+      } else if (mode === 1) {
+        vx = rand(-0.2, 0.2) + 0.06;
+        vz = rand(-0.2, 0.2);
+        vy = rand(0.35, 0.95);
+      } else if (mode === 2) {
+        vx = rand(0.7, 1.45);
+        vz = rand(0.2, 0.6);
+        vy = -rand(0.42, 0.85);
+      } else if (mode === 3) {
+        vx = rand(-0.25, 0.3) + 0.08;
+        vz = rand(-0.18, 0.18);
+        vy = -rand(0.62, 1.25);
+      } else if (mode === 4) {
+        vx = rand(-0.15, 0.2);
+        vz = rand(-0.12, 0.12);
+        vy = -rand(0.16, 0.42);
       } else {
-        const u = (b.life - 0.37) / 0.45;
-        sy = Math.max(0.02, 1 - u * u);
+        vx = rand(0.06, 0.3);
+        vz = rand(-0.1, 0.1);
+        vy = rand(-0.035, 0.05);
       }
-      b.group.scale.y = b.targetScale * sy;
-      b.group.position.y = -0.35 + sy * 0.38;
+      this.weatherPos[i3] = fx + rand(-half, half);
+      this.weatherPos[i3 + 1] = y;
+      this.weatherPos[i3 + 2] = fz + rand(-half, half);
+      this.weatherVel[i3] = vx;
+      this.weatherVel[i3 + 1] = vy;
+      this.weatherVel[i3 + 2] = vz;
     }
+    this.weatherPosAttr.needsUpdate = true;
+    this.weatherDataAttr.needsUpdate = true;
+    this.weatherPoints.visible = true;
+  }
 
-    // Falling Blood Eclipse meteors
-    for (let i = this.meteors.length - 1; i >= 0; i--) {
-      const m = this.meteors[i];
-      m.life += dt;
-      const u = Math.min(1, m.life / m.maxLife);
-      m.group.position.lerpVectors(m.start, m.end, u);
-      m.trailAccum += dt;
-      if (m.trailAccum >= 0.03) {
-        m.trailAccum = 0;
-        this.spawnTrailDot(m.group.position.x, m.group.position.y, m.group.position.z, 'orange', 1.35);
-      }
-      if (u >= 1) {
-        this.group.remove(m.group);
-        this.meteors.splice(i, 1);
-        this.spawnBurst(m.end.x, 0.35, m.end.z, 18, 'orange', 5.6);
-        this.spawnBurst(m.end.x, 0.5, m.end.z, 8, 'smoke', 3.4);
-        this.spawnRing(m.end.x, m.end.z, m.impactRadius * 1.15, PALETTE.crimsonBright, 0.34);
-        this.flashLight(m.end.x, 1.4, m.end.z, PALETTE.torchFlame, 26, 11, 0.24);
-      }
+  /** Compute the ground point at screen centre plus the pixel scale / field half-size. */
+  private updateWeatherFocus(): void {
+    const cam = this.engine.camera;
+    this.tmpVec.set(0, 0, 0).unproject(cam);
+    cam.getWorldDirection(this.tmpDir);
+    let fx = this.tmpVec.x;
+    let fz = this.tmpVec.z;
+    if (Math.abs(this.tmpDir.y) > 1e-4) {
+      const t = -this.tmpVec.y / this.tmpDir.y;
+      fx += this.tmpDir.x * t;
+      fz += this.tmpDir.z * t;
     }
+    const zoom = cam.zoom || 1;
+    const viewH = Math.max(4, (cam.top - cam.bottom) / zoom);
+    this.weatherViewH = viewH;
+    this.weatherHalf = Math.max(14, Math.min(34, 17 * (viewH / 28)));
+    this.weatherFocusX = fx;
+    this.weatherFocusZ = fz;
+  }
 
-    // Coven Verdict light pillars & coffin spikes
-    for (let i = this.verdicts.length - 1; i >= 0; i--) {
-      const v = this.verdicts[i];
-      v.life += dt;
-      if (v.life >= v.maxLife) {
-        this.group.remove(v.group);
-        v.materials.forEach((m) => m.dispose());
-        this.verdicts.splice(i, 1);
-        continue;
+  private updateWeather(dt: number): void {
+    const kind = this.weatherKind;
+    if (!kind) return;
+    const spec = WEATHER_SPEC[kind];
+    this.updateWeatherFocus();
+    const half = this.weatherHalf;
+    const fx = this.weatherFocusX;
+    const fz = this.weatherFocusZ;
+    const t = this.weatherClock;
+    const u = this.weatherMat.uniforms;
+    u.uPxPerUnit.value = (this.engine.canvasHeight * this.engine.pixelRatioValue) / Math.max(1, this.weatherViewH);
+    u.uCenter.value.set(fx, 0, fz);
+    u.uHalf.value.set(half, half);
+    u.uTime.value = t;
+    const mode = spec.mode;
+    const pos = this.weatherPos;
+    const vel = this.weatherVel;
+    const phase = this.weatherPhase;
+    const minX = fx - half;
+    const minZ = fz - half;
+    const span = half * 2;
+    const yMin = spec.yMin;
+    const ySpan = spec.yMax - spec.yMin;
+    for (let i = 0; i < this.weatherCount; i++) {
+      const i3 = i * 3;
+      const ph = phase[i];
+      let x = pos[i3];
+      let y = pos[i3 + 1];
+      let z = pos[i3 + 2];
+      const vx = vel[i3];
+      const vy = vel[i3 + 1];
+      const vz = vel[i3 + 2];
+      if (mode === 0) {
+        // Fireflies: meandering hover, wrapped horizontally around the camera focus.
+        x += (vx + Math.sin(t * 0.7 + ph) * 0.4) * dt;
+        z += (vz + Math.cos(t * 0.6 + ph * 1.4) * 0.4) * dt;
+        y = vy + Math.sin(t * 0.85 + ph * 2.3) * 0.28 + Math.sin(t * 2.2 + ph) * 0.07;
+        if (y < yMin) y = yMin;
+        else if (y > yMin + ySpan) y = yMin + ySpan;
+      } else if (mode === 1) {
+        x += (vx + Math.sin(t * 1.2 + ph) * 0.36 + 0.1) * dt;
+        z += (vz + Math.cos(t * 1.0 + ph * 1.5) * 0.36) * dt;
+        y += vy * dt;
+      } else if (mode === 2) {
+        x += (vx + Math.sin(t * 1.15 + ph) * 0.55) * dt;
+        z += (vz + Math.cos(t * 0.9 + ph * 1.2) * 0.28) * dt;
+        y += (vy + Math.sin(t * 2.3 + ph) * 0.16) * dt;
+      } else if (mode === 3) {
+        x += (vx + Math.sin(t * 0.7 + ph) * 0.24) * dt;
+        z += (vz + Math.cos(t * 0.6 + ph * 1.3) * 0.24) * dt;
+        y += vy * dt;
+      } else if (mode === 4) {
+        x += (vx + Math.sin(t * 0.5 + ph) * 0.17) * dt;
+        z += (vz + Math.cos(t * 0.45 + ph) * 0.17) * dt;
+        y += (vy + Math.sin(t * 0.8 + ph * 1.7) * 0.05) * dt;
+      } else {
+        x += (vx + Math.sin(t * 0.26 + ph) * 0.1) * dt;
+        z += (vz + Math.cos(t * 0.22 + ph * 1.2) * 0.1) * dt;
+        y += (vy + Math.sin(t * 0.4 + ph) * 0.05) * dt;
       }
-      const u = v.life / v.maxLife;
-      const pillarScale = 0.8 + u * 1.45;
-      const fade = Math.pow(1 - u, 1.5);
-      v.pillarInner.scale.set(0.75 * (1 - u * 0.45), 1, 0.75 * (1 - u * 0.45));
-      v.pillarOuter.scale.set(1.65 * pillarScale, 1, 1.65 * pillarScale);
-      (v.pillarInner.material as THREE.MeshBasicMaterial).opacity = 0.92 * fade;
-      (v.pillarOuter.material as THREE.MeshBasicMaterial).opacity = 0.65 * fade;
-
-      // Coffin spikes erupt fast, hold, then sink
-      let spikeY = 1.0;
-      if (u < 0.12) spikeY = 1 - Math.pow(1 - u / 0.12, 3);
-      else if (u < 0.55) spikeY = 1.0;
-      else spikeY = Math.max(0.02, 1 - (u - 0.55) / 0.45);
-      v.spikes.scale.y = spikeY;
+      x = minX + wrapRange(x - minX, span);
+      z = minZ + wrapRange(z - minZ, span);
+      if (mode !== 0) y = yMin + wrapRange(y - yMin, ySpan);
+      pos[i3] = x;
+      pos[i3 + 1] = y;
+      pos[i3 + 2] = z;
     }
+    this.weatherPosAttr.needsUpdate = true;
+  }
 
-    // Slash ribbons
-    for (let i = this.slashes.length - 1; i >= 0; i--) {
-      const s = this.slashes[i];
-      s.life += dt;
-      if (s.life >= s.maxLife) {
-        this.group.remove(s.mesh);
-        s.mat.dispose();
-        this.slashes.splice(i, 1);
-        continue;
+  private initMoonOverlay(): void {
+    const root = document.createElement('div');
+    root.className = 'fx-bloodmoon';
+    root.style.cssText = 'position:absolute;inset:0;pointer-events:none;overflow:hidden;display:none;opacity:0;z-index:0;';
+    const vignette = document.createElement('div');
+    vignette.className = 'fx-bloodmoon-vignette';
+    vignette.style.cssText = 'position:absolute;inset:0;background:radial-gradient(ellipse at 50% 46%, rgba(255,150,70,0) 30%, rgba(255,90,40,0.10) 54%, rgba(205,26,46,0.30) 78%, rgba(62,0,16,0.64) 100%);';
+    root.appendChild(vignette);
+    const disc = document.createElement('div');
+    disc.className = 'fx-bloodmoon-disc';
+    // Anchored to the right playfield margin (~30% down) so it clears the HUD top bar, toasts and bottom spell bar at 720p–1080p.
+    disc.style.cssText = 'position:absolute;right:clamp(10px,1.6vw,30px);top:30%;width:clamp(92px,7.2vw,136px);height:clamp(92px,7.2vw,136px);border-radius:50%;will-change:transform;background:radial-gradient(circle at 38% 36%, #ffe6a8 0%, #ffb347 14%, #ff5a2a 38%, #ff1e42 58%, #8a0f28 82%, #3a0412 100%);box-shadow:0 0 34px 10px rgba(255,70,40,0.55), 0 0 88px 20px rgba(255,40,50,0.28), inset -12px -8px 0 4px rgba(18,0,8,0.85);';
+    const ring = document.createElement('div');
+    ring.style.cssText = 'position:absolute;inset:-18%;border-radius:50%;border:2px dashed rgba(255,214,140,0.5);box-shadow:0 0 16px rgba(255,140,60,0.45);';
+    disc.appendChild(ring);
+    root.appendChild(disc);
+    this.overlay.insertBefore(root, this.overlay.firstChild);
+    this.moonRoot = root;
+    this.moonDisc = disc;
+  }
+
+  /** 0 = hidden, 0 < f <= 1 = fade in the crimson-gold vignette + eclipse disc at opacity f. */
+  setBloodMoon(activeFrac: number): void {
+    this.moonFrac = Number.isFinite(activeFrac) ? clamp01(activeFrac) : 0;
+  }
+
+  private updateMoonOverlay(): void {
+    const root = this.moonRoot;
+    if (!root) return;
+    const f = this.moonFrac;
+    if (f <= 0.001) {
+      if (this.moonVisible) {
+        root.style.display = 'none';
+        this.moonVisible = false;
       }
-      const p = Math.max(0, Math.min(1, s.life / s.maxLife));
-      s.mesh.visible = s.life >= 0;
-      s.mat.uniforms.uProgress.value = p;
+      return;
     }
-
-    // Ink speed-echo slashes
-    for (let i = this.inkSlashes.length - 1; i >= 0; i--) {
-      const s = this.inkSlashes[i];
-      s.life += dt;
-      if (s.life >= s.maxLife) {
-        this.group.remove(s.mesh);
-        s.mat.dispose();
-        this.inkSlashes.splice(i, 1);
-        continue;
-      }
-      const u = s.life / s.maxLife;
-      s.mat.opacity = 0.68 * (1 - u);
-      s.mesh.scale.x = 1.04 + u * 0.25;
+    if (!this.moonVisible) {
+      root.style.display = 'block';
+      this.moonVisible = true;
     }
-
-    // Fading blood splatters
-    for (let i = this.decals.length - 1; i >= 0; i--) {
-      const d = this.decals[i];
-      d.life += dt;
-      if (d.life >= d.maxLife) {
-        this.group.remove(d.mesh);
-        d.mat.dispose();
-        this.decals.splice(i, 1);
-        continue;
-      }
-      if (d.life > d.maxLife - 2.5) {
-        d.mat.opacity = 0.72 * ((d.maxLife - d.life) / 2.5);
-      }
-    }
-
-    // Floating DOM popups
-    for (let i = this.floaters.length - 1; i >= 0; i--) {
-      const f = this.floaters[i];
-      f.life += dt;
-      if (f.life >= f.maxLife) {
-        f.el.remove();
-        this.floaters.splice(i, 1);
-        continue;
-      }
-      f.worldPos.y += f.vy * dt;
-      const pos = this.engine.projectToScreen(f.worldPos);
-      f.el.style.transform = `translate(${Math.round(pos.x)}px, ${Math.round(pos.y)}px) translate(-50%, -50%)`;
-      f.el.style.opacity = String(1 - Math.pow(f.life / f.maxLife, 2));
+    root.style.opacity = f.toFixed(3);
+    if (this.moonDisc) {
+      const s = (0.86 + 0.14 * f) * (1 + 0.035 * Math.sin(this.clock * 2.4));
+      this.moonDisc.style.transform = `rotate(${(this.clock * 14).toFixed(2)}deg) scale(${s.toFixed(3)})`;
     }
   }
 
-  public clearAll(): void {
-    for (const p of this.particles) this.group.remove(p.mesh);
-    this.particles.length = 0;
+  /* ================================================================ */
+  /* Range indicator + spell reticles                                 */
+  /* ================================================================ */
 
-    for (const r of this.rings) {
-      this.group.remove(r.mesh);
-      (r.mesh.material as THREE.Material).dispose();
+  showRange(x: number, z: number, radius: number, color: string): void {
+    const c = new THREE.Color(color);
+    this.rangeMat.color.setRGB(c.r * 1.8, c.g * 1.8, c.b * 1.8);
+    this.rangeFillMat.color.setRGB(c.r * 0.9, c.g * 0.9, c.b * 0.9);
+    this.rangeGroup.position.set(x, 0.09, z);
+    this.rangeRing.scale.set(radius, 1, radius);
+    this.rangeFill.scale.set(radius, 1, radius);
+    this.rangeGroup.visible = true;
+    this.swoopGroup.visible = false;
+  }
+
+  hideRange(): void {
+    this.rangeGroup.visible = false;
+  }
+
+  showMistReticle(x: number, z: number, radius = 3.2): void {
+    this.showRange(x, z, radius, PALETTE.crimson);
+    this.rangeMat.opacity = 0.95;
+    this.rangeFillMat.opacity = 0.16;
+  }
+
+  showSwoopReticle(x: number, z: number, angle: number): void {
+    this.rangeGroup.visible = false;
+    this.swoopGroup.visible = true;
+    this.swoopGroup.position.set(x, 0.1, z);
+    this.swoopGroup.rotation.y = angle;
+  }
+
+  hideSwoopReticle(): void {
+    this.swoopGroup.visible = false;
+  }
+
+  resetRangeStyle(): void {
+    this.rangeMat.opacity = 0.95;
+    this.rangeFillMat.opacity = 0.09;
+  }
+
+  /* ================================================================ */
+  /* DOM popups + blood orbs                                          */
+  /* ================================================================ */
+
+  spawnPopup(text: string, x: number, z: number, style: EventPopupStyle): void {
+    let view = this.popups.find((p) => !p.active);
+    if (!view) {
+      if (this.popups.length >= 28) {
+        view = this.popups.reduce((a, b) => (a.age / a.life > b.age / b.life ? a : b));
+      } else {
+        const el = document.createElement('div');
+        el.className = 'fx-popup';
+        this.overlay.appendChild(el);
+        view = { el, x: 0, y: 0, z: 0, age: 0, life: 1, driftX: 0, active: false };
+        this.popups.push(view);
+      }
     }
-    this.rings.length = 0;
+    view.active = true;
+    view.age = 0;
+    view.life = style === 'execute' ? 1.15 : style === 'income' ? 1.35 : style === 'crit' ? 0.8 : 0.95;
+    view.x = x;
+    view.y = 0.9;
+    view.z = z;
+    view.driftX = rand(-18, 18);
+    view.el.textContent = text;
+    view.el.className = `fx-popup fx-${style}`;
+    view.el.style.opacity = '0';
+  }
 
-    for (const b of this.beams) {
-      this.group.remove(b.mesh);
-      (b.mesh.material as THREE.Material).dispose();
+  spawnBloodOrb(x: number, z: number): void {
+    let view = this.orbs.find((o) => !o.active);
+    if (!view) {
+      if (this.orbs.length >= 16) return;
+      const el = document.createElement('div');
+      el.className = 'fx-blood-orb';
+      this.overlay.appendChild(el);
+      view = { el, x: 0, y: 0, z: 0, age: 0, life: 0.62, arc: 0, active: false };
+      this.orbs.push(view);
     }
-    this.beams.length = 0;
+    view.active = true;
+    view.age = 0;
+    view.life = rand(0.52, 0.7);
+    view.x = x;
+    view.y = 0.7;
+    view.z = z;
+    view.arc = rand(-80, 80);
+    view.el.style.opacity = '1';
+  }
 
-    for (const p of this.pillars) {
-      this.group.remove(p.mesh);
-      p.mat.dispose();
+  private updateDom(dt: number): void {
+    const viewportW = this.engine.canvasWidth;
+    const viewportH = this.engine.canvasHeight;
+    const start = { x: 300, y: 300 };
+    for (const p of this.popups) {
+      if (!p.active) {
+        if (p.el.style.display !== 'none') p.el.style.display = 'none';
+        continue;
+      }
+      p.age += dt;
+      if (p.age >= p.life) {
+        p.active = false;
+        p.el.style.display = 'none';
+        continue;
+      }
+      p.el.style.display = 'block';
+      const f = p.age / p.life;
+      this.engine.projectToScreen(p.x, p.y, p.z, start);
+      const rise = 56 * (1 - Math.pow(1 - f, 2.2));
+      const scl = f < 0.14 ? 0.5 + (f / 0.14) * 0.72 : f < 0.28 ? 1.22 - ((f - 0.14) / 0.14) * 0.22 : 1;
+      const x = Math.max(40, Math.min(viewportW - 40, start.x + p.driftX * f));
+      const y = Math.max(70, Math.min(viewportH - 130, start.y - 22 - rise));
+      p.el.style.transform = `translate(-50%, -50%) translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) scale(${scl.toFixed(3)})`;
+      p.el.style.opacity = String(f > 0.68 ? Math.max(0, 1 - (f - 0.68) / 0.32) : Math.min(1, f / 0.08));
     }
-    this.pillars.length = 0;
-
-    for (const l of this.lightning) {
-      this.group.remove(l.mesh);
-      l.mat.dispose();
+    // Blood orbs fly to the HUD blood counter
+    const bloodEl = document.getElementById('hud-blood-icon');
+    const bloodRect = bloodEl ? bloodEl.getBoundingClientRect() : null;
+    const tx = bloodRect ? bloodRect.left + bloodRect.width / 2 : 54;
+    const ty = bloodRect ? bloodRect.top + bloodRect.height / 2 : 38;
+    for (const o of this.orbs) {
+      if (!o.active) {
+        if (o.el.style.display !== 'none') o.el.style.display = 'none';
+        continue;
+      }
+      o.age += dt;
+      if (o.age >= o.life) {
+        o.active = false;
+        o.el.style.display = 'none';
+        continue;
+      }
+      o.el.style.display = 'block';
+      const f = o.age / o.life;
+      this.engine.projectToScreen(o.x, o.y, o.z, start);
+      const sx = start.x;
+      const sy = start.y;
+      const cx = (sx + tx) / 2 + o.arc;
+      const cy = Math.min(sy, ty) - 120;
+      const e = f * f * (3 - 2 * f);
+      const x = (1 - e) * (1 - e) * sx + 2 * (1 - e) * e * cx + e * e * tx;
+      const y = (1 - e) * (1 - e) * sy + 2 * (1 - e) * e * cy + e * e * ty;
+      o.el.style.transform = `translate(-50%, -50%) translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) scale(${(1.15 - e * 0.45).toFixed(3)})`;
+      o.el.style.opacity = f > 0.9 ? '0.4' : '1';
     }
-    this.lightning.length = 0;
+  }
 
-    for (const b of this.boneSpikes) this.group.remove(b.group);
-    this.boneSpikes.length = 0;
+  /* ================================================================ */
+  /* Per-frame update                                                  */
+  /* ================================================================ */
 
-    for (const m of this.meteors) this.group.remove(m.group);
-    this.meteors.length = 0;
+  update(dt: number): void {
+    const safeDt = Math.min(Math.max(dt, 0), 0.1);
+    this.clock += safeDt;
+    this.weatherClock += safeDt;
+    this.updateParticles(safeDt);
+    this.updateWeather(safeDt);
+    this.updateArcs(safeDt);
+    this.updateFlames(safeDt);
+    this.updateNovas(safeDt);
+    this.updateSigils(safeDt);
+    this.updateFlashes(safeDt);
+    this.updateBubbles(safeDt);
 
-    for (const v of this.verdicts) {
-      this.group.remove(v.group);
-      v.materials.forEach((m) => m.dispose());
-    }
-    this.verdicts.length = 0;
-
+    // Slashes
     for (const s of this.slashes) {
-      this.group.remove(s.mesh);
-      s.mat.dispose();
-    }
-    this.slashes.length = 0;
-
-    for (const s of this.inkSlashes) {
-      this.group.remove(s.mesh);
-      s.mat.dispose();
-    }
-    this.inkSlashes.length = 0;
-
-    for (const d of this.decals) {
-      this.group.remove(d.mesh);
-      d.mat.dispose();
-    }
-    this.decals.length = 0;
-
-    for (const entry of this.zoneMeshes.values()) {
-      this.group.remove(entry.group);
-      entry.mat.dispose();
-      entry.mat2?.dispose();
-      entry.eclipseMats?.forEach((m) => m.dispose());
-    }
-    this.zoneMeshes.clear();
-
-    for (const vis of this.prismBeams.values()) {
-      this.group.remove(vis.group);
-      vis.coreMat.dispose();
-      vis.helixMat.dispose();
-      vis.sourceGlowMat.dispose();
-      vis.impactGlowMat.dispose();
-      vis.impactRingMat.dispose();
-      vis.focusRingMat.dispose();
-    }
-    this.prismBeams.clear();
-
-    for (const l of this.lightPool) {
-      l.active = false;
-      l.light.visible = false;
-      l.light.intensity = 0;
+      if (!s.active) continue;
+      s.age += safeDt;
+      const f = Math.min(1, s.age / s.life);
+      s.mat.uniforms.uProgress.value = f;
+      s.mat.uniforms.uOpacity.value = 1 - Math.max(0, (f - 0.72) / 0.28) * 0.9;
+      if (f >= 1) {
+        s.active = false;
+        s.mesh.visible = false;
+      }
     }
 
-    for (const f of this.floaters) f.el.remove();
-    this.floaters.length = 0;
+    // Rings
+    for (const r of this.rings) {
+      if (!r.active) continue;
+      r.age += safeDt;
+      const f = Math.min(1, r.age / r.life);
+      const e = 1 - Math.pow(1 - f, 2.2);
+      const radius = r.fromRadius + (r.toRadius - r.fromRadius) * e;
+      r.mesh.scale.set(radius, 1, radius);
+      r.mat.opacity = (1 - f) * 0.9;
+      if (f >= 1) {
+        r.active = false;
+        r.mesh.visible = false;
+      }
+    }
 
-    this.hideRangeRing();
-    this.updateSpellReticle(null, 0, 0, 1);
+    // Subtle pulse on range ring / swoop reticle
+    if (this.rangeGroup.visible) {
+      const t = performance.now() * 0.001;
+      this.rangeMat.opacity = (this.rangeFillMat.opacity > 0.12 ? 0.95 : 0.8) + Math.sin(t * 4.0) * 0.096;
+    }
+    if (this.swoopGroup.visible) {
+      const t = performance.now() * 0.001;
+      this.swoopMat.opacity = 0.72 + Math.sin(t * 5) * 0.18;
+    }
+
+    this.updateMoonOverlay();
+    this.updateDom(safeDt);
   }
 
-  public dispose(): void {
-    this.clearAll();
-    this.floatRoot.remove();
-    this.scene.remove(this.group);
-    this.sparkGeo.dispose();
-    this.trailGeo.dispose();
-    this.ringGeo.dispose();
-    this.zoneGeo.dispose();
-    this.slashGeo.dispose();
-    this.beamGeo.dispose();
-    this.unitCylGeo.dispose();
-    this.prismBeamGeo.dispose();
-    this.glowQuadGeo.dispose();
-    this.focusRingGeo.dispose();
-    this.constructPillarGeo.dispose();
-    this.pillarGeo.dispose();
-    this.mistPuffGeo.dispose();
-    this.decalGeo.dispose();
-    this.meteorCoreGeo.dispose();
-    this.meteorTailGeo.dispose();
-    this.coffinSpikeGeo.dispose();
-    this.moonDiscGeo.dispose();
-    this.moonRingGeo.dispose();
-    this.moonOuterGeo.dispose();
-    this.matCrimson.dispose();
-    this.matInk.dispose();
-    this.matOrange.dispose();
-    this.matViolet.dispose();
-    this.matGold.dispose();
-    this.matWhiteHot.dispose();
-    this.matTeal.dispose();
-    this.matCyan.dispose();
-    this.matBone.dispose();
-    this.matObsidian.dispose();
-    this.matSmoke.dispose();
-    this.matMistPuff.dispose();
+  /** Remove all DOM popup/orb nodes (used on world teardown). */
+  clearDom(): void {
+    for (const p of this.popups) p.el.remove();
+    for (const o of this.orbs) o.el.remove();
+    this.popups = [];
+    this.orbs = [];
+  }
+
+  dispose(): void {
+    this.clearDom();
+    if (this.moonRoot) {
+      this.moonRoot.remove();
+      this.moonRoot = null;
+      this.moonDisc = null;
+      this.moonVisible = false;
+    }
+    this.scene.remove(this.particleMesh);
+    this.particleMesh.dispose();
+    for (const s of this.slashes) this.scene.remove(s.mesh);
+    for (const r of this.rings) this.scene.remove(r.mesh);
+    this.scene.remove(this.rangeGroup);
+    this.scene.remove(this.swoopGroup);
+    for (const [, v] of this.projViews) this.scene.remove(v.group);
+    for (const pool of Object.values(this.projPools)) for (const v of pool) this.scene.remove(v.group);
+    for (const [, z] of this.zoneViews) this.scene.remove(z.mesh);
+    for (const s of this.beamStrands) this.scene.remove(s.mesh);
+    for (const a of this.arcs) this.scene.remove(a.mesh);
+    for (const f of this.flames) this.scene.remove(f.mesh);
+    for (const n of this.novas) this.scene.remove(n.mesh);
+    for (const s of this.sigils) this.scene.remove(s.mesh);
+    for (const f of this.flashes) this.scene.remove(f.mesh);
+    for (const b of this.bubbles) this.scene.remove(b.mesh);
+    this.scene.remove(this.weatherPoints);
+    for (const g of this.ownedGeo) g.dispose();
+    for (const m of this.ownedMat) m.dispose();
+    this.ownedGeo.length = 0;
+    this.ownedMat.length = 0;
+    this.projViews.clear();
+    this.projPools = {};
+    this.zoneViews.clear();
+    this.particles.length = 0;
+    this.ambientAcc.clear();
+    this.enemyScratch.clear();
+    this.weatherKind = null;
+    this.weatherCount = 0;
   }
 }
