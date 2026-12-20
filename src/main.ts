@@ -1,664 +1,1374 @@
-import * as THREE from 'three';
 import './ui/styles.css';
-import { SoundEngine } from './audio/sfx';
-import { GAME_CONFIG, SPELL_DEFS, WARCAMP_STAGE_NAMES } from './data/balance';
-import { getMapById, MAPS } from './data/maps';
-import { PALETTE } from './data/palette';
+import * as THREE from 'three';
+import { Engine } from './render/engine';
 import { CameraController } from './render/cameraController';
-import { RenderEngine } from './render/engine';
-import { buildMapScene, type BuiltMapScene } from './render/mapRenderer';
-import { MeshFactory } from './render/meshFactory';
-import { SceneSync } from './render/sceneSync';
-import { VFXManager } from './render/vfxManager';
-import { stepCombatSimulation } from './sim/combat';
+import { WorldView } from './render/sceneSync';
+import { SFX } from './audio/sfx';
+import { Hud, type BossBarInfo, type HudUiState } from './ui/hud';
+import { RadialMenu, type RadialActions } from './ui/radialMenu';
+import { Overlays, loadProgress, markMapCompleted, type OverlaysCallbacks } from './ui/overlays';
+import { MapEditor } from './ui/mapEditor';
+import { MAPS, hvToWorld, worldToHv } from './data/maps';
 import {
+  BUILDINGS,
+  ENEMIES,
+  SPELLS,
+  SPELL_BLOODMOON,
+  SPELL_FLOCK,
+  SPELL_METEOR,
+  SPELL_MIST,
+  SPELL_NOVA,
+  SPELL_VEIL,
+  warcampStageName,
+  waveCountForMap,
+  waveDef,
+} from './data/balance';
+import { resolveDifficulty } from './data/difficulty';
+import { computeEssenceReward } from './data/meta';
+import { PALETTE } from './data/palette';
+import type {
+  DifficultyId,
+  DifficultySliders,
+  GameEvent,
+  GameState,
+  MapId,
+  SpellId,
+  TowerBranch,
+  TowerType,
+} from './types';
+import {
+  FIXED_DT,
+  buildOrUpgradeCivic,
   buildTower,
-  createInitialGameState,
+  createGameState,
   cycleTowerTargeting,
+  drainEvents,
   sellTower,
+  specializeTower,
+  stepSim,
+  towerAtPlot,
   upgradeTower,
-  upgradeVillageBuilding,
 } from './sim/gameState';
-import { MapPathing } from './sim/pathing';
-import { canCastSpell, castSpell, updateSpells } from './sim/spells';
-import { buildStagingUnits, startWaveEarlyOrNow, updateWaveManager } from './sim/waveManager';
-import type { GameState, MapDefinition, SpellId } from './types';
-import { GameHUD } from './ui/hud';
-import { MapEditorOverlay } from './ui/mapEditor';
-import { GameOverlays, loadSavedDifficulty, markMapCompleted } from './ui/overlays';
-import { RadialMenu } from './ui/radialMenu';
+import { getMapLanes, nearestLanePoint } from './sim/pathing';
+import { tryCastSpell } from './sim/spells';
+import { startWave, upcomingWaveNumber } from './sim/waveManager';
+import {
+  assignSpellSlot,
+  bonusesForProfile,
+  isMapUnlocked,
+  loadProfile,
+  loadoutForProfile,
+  purchaseSkill,
+  purchaseSpellUnlock,
+  recordRun,
+  resetProfile,
+  saveProfile,
+  type Profile,
+} from './meta/profile';
 
-class CrimsonHearthApp {
-  private engine: RenderEngine;
-  private cameraCtrl: CameraController;
-  private factory: MeshFactory;
-  private vfx: VFXManager;
-  private sceneSync: SceneSync;
-  private audio: SoundEngine;
-  private hud: GameHUD;
-  private radial: RadialMenu;
-  private overlays: GameOverlays;
-  private editor: MapEditorOverlay;
+/* ================================================================== */
+/* DOM roots + feature flag                                            */
+/* ================================================================== */
 
-  private currentMap: MapDefinition = MAPS[0];
-  private difficultyMultiplier = loadSavedDifficulty();
-  private pathing!: MapPathing;
-  private mapScene: BuiltMapScene | null = null;
-  private state!: GameState;
+const params = new URLSearchParams(window.location.search);
+const editorEnabled = params.get('editor') === '1';
 
-  private armedSpell: SpellId | null = null;
-  private cursorGround = new THREE.Vector3();
-  private cursorValid = false;
-  private raycaster = new THREE.Raycaster();
-  private mouseNdc = new THREE.Vector2();
+const canvasContainer = document.getElementById('canvas-container') as HTMLElement;
+const vfxOverlay = document.getElementById('vfx-overlay') as HTMLElement;
+const hudRoot = document.getElementById('hud-root') as HTMLElement;
+const radialRoot = document.getElementById('radial-root') as HTMLElement;
+const overlayRoot = document.getElementById('overlay-root') as HTMLElement;
+const editorRoot = document.getElementById('editor-root') as HTMLElement;
+if (!editorEnabled) editorRoot.style.display = 'none';
 
-  private rafId = 0;
-  private lastFrameMs = 0;
-  private accumulator = 0;
-  private realTime = 0;
+/* ================================================================== */
+/* App state                                                           */
+/* ================================================================== */
 
-  constructor() {
-    const canvasContainer = document.getElementById('canvas-container')!;
-    const hudRoot = document.getElementById('hud-root')!;
+type AppMode = 'boot' | 'title' | 'playing';
+type TitleScreen = 'title' | 'maps' | 'codex';
 
-    this.engine = new RenderEngine(canvasContainer);
-    this.cameraCtrl = new CameraController(this.engine);
-    this.factory = new MeshFactory();
-    this.vfx = new VFXManager(this.engine, hudRoot);
-    this.vfx.setMeshFactory(this.factory);
-    this.sceneSync = new SceneSync(this.engine.scene, this.factory, this.vfx);
-    this.audio = new SoundEngine();
-    this.overlays = new GameOverlays(hudRoot);
-    this.editor = new MapEditorOverlay(hudRoot, this.cameraCtrl, this.engine.renderer.domElement);
+const profile: Profile = loadProfile();
 
-    this.radial = new RadialMenu(hudRoot, this.engine, this.vfx, {
-      onBuildTower: (plotId, type) => {
-        this.audio.unlock();
-        const t = buildTower(this.state, this.currentMap, plotId, type);
-        if (t) this.audio.playBuild();
-      },
-      onUpgradeTower: (towerId, branch) => {
-        this.audio.unlock();
-        if (upgradeTower(this.state, towerId, branch)) this.audio.playUpgrade();
-      },
-      onSellTower: (towerId) => {
-        this.audio.unlock();
-        if (sellTower(this.state, towerId) > 0) this.audio.playSell();
-      },
-      onCycleTargeting: (towerId) => {
-        this.audio.unlock();
-        const mode = cycleTowerTargeting(this.state, towerId);
-        if (mode) this.hud.showToast(`Targeting: ${mode}`, 1.2);
-      },
-      onUpgradeVillage: (plotId) => {
-        this.audio.unlock();
-        if (upgradeVillageBuilding(this.state, plotId)) this.audio.playUpgrade();
-      },
-      onClose: () => {},
-    });
+let mode: AppMode = 'boot';
+let titleScreen: TitleScreen = 'title';
+let world: WorldView | null = null;
+let cameraCtrl: CameraController | null = null;
+let state: GameState | null = null;
+let currentMapId: MapId = profile.selectedMapId ?? 'lantern_hollow';
 
-    this.hud = new GameHUD(hudRoot, {
-      onStartWave: () => {
-        this.audio.unlock();
-        if (startWaveEarlyOrNow(this.state, this.pathing, true)) {
-          this.radial.close();
-        }
-      },
-      onTogglePause: () => {
-        this.audio.unlock();
-        this.togglePause();
-      },
-      onToggleSpeed: () => {
-        this.audio.unlock();
-        this.toggleSpeed();
-      },
-      onToggleMute: () => {
-        this.audio.unlock();
-        this.audio.toggleMute();
-      },
-      onOpenMapSelect: () => {
-        this.audio.unlock();
-        this.showTitle();
-      },
-      onRestart: () => {
-        this.audio.unlock();
-        this.loadMap(this.currentMap, false);
-      },
-      onArmSpell: (id) => {
-        this.audio.unlock();
-        this.armSpell(id);
-      },
-    });
+let paused = false;
+let speed: 1 | 2 = 1;
+let armedSpell: SpellId | null = null;
+let accumulator = 0;
+let titleInGame = false;
+let pendingEnd: { result: 'victory' | 'defeat'; timer: number; essence: number } | null = null;
+let lastGateToastAt = -1e9;
+let lastSmiteToastAt = -1e9;
+let lastSummonToastAt = -1e9;
+let worldToken = 0;
+let musicLevel = -1;
 
-    this.bindInput();
+let warcampHoverActive = false;
+const lastHover = { inCanvas: false, x: 0, y: 0 };
+const tmpColorGold = new THREE.Color(PALETTE.gold);
+const tmpColorCrimson = new THREE.Color(PALETTE.crimson);
 
-    // Load Map 1 in title backdrop mode so the full gothic diorama is alive behind the menu
-    this.loadMap(MAPS[0], true);
+/* ================================================================== */
+/* Engine + subsystems                                                 */
+/* ================================================================== */
 
-    this.lastFrameMs = performance.now();
-    this.rafId = requestAnimationFrame((now) => this.loop(now));
-  }
+const engine = new Engine(canvasContainer);
+const sfx = new SFX();
+sfx.installUnlock();
 
-  private loadMap(map: MapDefinition, startInTitle: boolean): void {
-    this.radial.close();
-    this.vfx.clearAll();
-    this.sceneSync.clearAll();
-    this.armedSpell = null;
-    this.overlays.hideEndModal();
+function stopAudioLoops(): void {
+  (sfx as unknown as { stopAllLoops?: () => void }).stopAllLoops?.();
+}
 
-    if (this.mapScene) {
-      this.mapScene.dispose();
-      this.mapScene = null;
-    }
+function applyAudioAndGameSettings(): void {
+  sfx.setSfxVolume(profile.settings.sfxVolume);
+  sfx.setMusicVolume(profile.settings.musicVolume);
+  if (cameraCtrl) cameraCtrl.shakeEnabled = profile.settings.shake;
+}
+applyAudioAndGameSettings();
 
-    this.currentMap = map;
-    this.engine.applyMapTheme(map.theme ?? 'hollow');
-    this.pathing = new MapPathing(map);
-    this.mapScene = buildMapScene(map, this.pathing, this.factory);
-    this.engine.scene.add(this.mapScene.root);
-
-    this.state = createInitialGameState(map, startInTitle, this.difficultyMultiplier);
-    buildStagingUnits(this.state, this.pathing);
-
-    this.cameraCtrl.configure(map.bounds, map.cameraCenter, map.cameraDefaultZoom);
-    this.accumulator = 0;
-
-    if (startInTitle) {
-      this.overlays.showTitleScreen(this.difficultyMultiplier, (selected, diffMult) => {
-        this.audio.unlock();
-        this.difficultyMultiplier = diffMult;
-        this.overlays.hideTitleScreen();
-        this.loadMap(selected, false);
-        this.hud.showToast(`${selected.name} (${diffMult.toFixed(2)}x) — Place towers, then Start Wave`, 3.2);
-      });
-    } else {
-      this.overlays.hideTitleScreen();
-    }
-  }
-
-  private showTitle(): void {
-    this.loadMap(getMapById(this.currentMap.id), true);
-  }
-
-  private togglePause(): void {
-    if (this.state.phase !== 'prep' && this.state.phase !== 'wave') return;
-    this.state.simSpeed = this.state.simSpeed === 0 ? 1 : 0;
-  }
-
-  private toggleSpeed(): void {
-    if (this.state.phase !== 'prep' && this.state.phase !== 'wave') return;
-    if (this.state.simSpeed === 0 || this.state.simSpeed === 1) {
-      this.state.simSpeed = 2;
-    } else if (this.state.simSpeed === 2) {
-      this.state.simSpeed = 3;
-    } else {
-      this.state.simSpeed = 1;
-    }
-  }
-
-  private armSpell(id: SpellId): void {
-    if (this.armedSpell === id) {
-      this.armedSpell = null;
+const overlayCallbacks: OverlaysCallbacks & { onOpenCodex?: () => void } = {
+  onSelectMap: (mapId) => {
+    if (!isMapUnlocked(profile, mapId)) {
+      sfx.playError();
       return;
     }
-    if (!canCastSpell(this.state, id)) {
-      this.hud.showToast(`${SPELL_DEFS[id].name} recharging`, 1.1);
-      return;
-    }
-    this.radial.close();
-    this.armedSpell = id;
-  }
+    sfx.playUiClick();
+    startMap(mapId);
+  },
+  onResume: () => resumeFromInGameSelect(),
+  onPlayAgain: () => {
+    sfx.playUiClick();
+    startMap(currentMapId);
+  },
+  onEndMapSelect: () => {
+    sfx.playUiClick();
+    loadTitleWorld('maps');
+  },
+  onNextMap: (mapId) => {
+    if (!isMapUnlocked(profile, mapId)) return;
+    sfx.playUiClick();
+    startMap(mapId);
+  },
+  onDifficultyChange: (id: DifficultyId, sliders: DifficultySliders) => {
+    profile.difficultyId = id;
+    if (sliders) profile.customSliders = { ...sliders };
+    saveProfile(profile);
+  },
+  onSettingsChange: (patch) => {
+    Object.assign(profile.settings, patch);
+    saveProfile(profile);
+    applyAudioAndGameSettings();
+  },
+  onResetProfile: () => {
+    const fresh = resetProfile();
+    Object.assign(profile, fresh);
+    currentMapId = profile.selectedMapId;
+    applyAudioAndGameSettings();
+    if (mode === 'title') overlays.showTitle(titleScreen, false, profile);
+    else if (titleInGame) overlays.showTitle('maps', true, profile);
+  },
+  onOpenCodex: () => {
+    sfx.playUiClick();
+    loadTitleWorld('codex');
+  },
+};
 
-  private bindInput(): void {
-    const dom = this.engine.renderer.domElement;
+const overlays = new Overlays(overlayRoot, overlayCallbacks);
 
-    dom.addEventListener('pointermove', (e) => {
-      const rect = dom.getBoundingClientRect();
-      this.mouseNdc.set(
-        ((e.clientX - rect.left) / rect.width) * 2 - 1,
-        -((e.clientY - rect.top) / rect.height) * 2 + 1
-      );
-      this.cursorValid = this.cameraCtrl.raycastGround(e.clientX, e.clientY, this.cursorGround);
+const hud = new Hud(hudRoot, {
+  onStartWave: () => handleStartWave(),
+  onTogglePause: () => togglePause(),
+  onToggleSpeed: () => toggleSpeed(),
+  onToggleMute: () => toggleMute(),
+  onOpenMaps: () => openInGameMapSelect(),
+  onArmSpell: (spell) => toggleSpell(spell),
+  onWaveHover: (show, anchor) => handleHudWaveHover(show, anchor),
+});
 
-      // Hovering warcamp shows upcoming wave card
-      if (
-        this.mapScene &&
-        !this.armedSpell &&
-        (this.state.phase === 'prep' || this.state.phase === 'wave')
-      ) {
-        this.raycaster.setFromCamera(this.mouseNdc, this.engine.camera);
-        const hits = this.raycaster.intersectObject(this.mapScene.warcampHitbox, false);
-        if (hits.length > 0) {
-          this.overlays.showWarcampTooltip(this.state, e.clientX, e.clientY);
-        } else {
-          this.overlays.hideWarcampTooltip();
-        }
-      } else {
-        this.overlays.hideWarcampTooltip();
-      }
-    });
+const radialActions: RadialActions = {
+  build: (plotId, type) => doRadialBuild(plotId, type),
+  upgrade: (towerId) => doRadialUpgrade(towerId),
+  specialize: (towerId, branch) => doRadialSpecialize(towerId, branch),
+  cycleTargeting: (towerId) => doRadialCycleTargeting(towerId),
+  sell: (towerId) => doRadialSell(towerId),
+  civic: (plotId) => doRadialCivic(plotId),
+  previewRange: (x, z, radius, color) => {
+    if (!world || !profile.settings.showRangeOnSelect) return;
+    world.vfx.resetRangeStyle();
+    world.vfx.showRange(x, z, radius, color);
+  },
+  hideRangePreview: () => {
+    if (!world) return;
+    world.vfx.resetRangeStyle();
+    world.vfx.hideRange();
+  },
+  sfxClick: () => sfx.playUiClick(),
+};
 
-    dom.addEventListener('pointerdown', (e) => {
-      this.audio.unlock();
+const radial = new RadialMenu(radialRoot, engine, radialActions);
+const editor: MapEditor | null = editorEnabled ? new MapEditor(editorRoot) : null;
 
-      if (e.button === 2) {
-        this.armedSpell = null;
-        this.radial.close();
-        return;
-      }
+/* ================================================================== */
+/* Helpers                                                             */
+/* ================================================================== */
 
-      if (e.button !== 0) return;
-      if (this.state.phase !== 'prep' && this.state.phase !== 'wave') return;
-
-      const rect = dom.getBoundingClientRect();
-      this.mouseNdc.set(
-        ((e.clientX - rect.left) / rect.width) * 2 - 1,
-        -((e.clientY - rect.top) / rect.height) * 2 + 1
-      );
-
-      // 1. Cast armed spell
-      if (this.armedSpell) {
-        if (this.cameraCtrl.raycastGround(e.clientX, e.clientY, this.cursorGround)) {
-          if (castSpell(this.state, this.pathing, this.armedSpell, this.cursorGround.x, this.cursorGround.z)) {
-            this.armedSpell = null;
-          }
-        }
-        return;
-      }
-
-      // 2. Editor click hook (?editor=1)
-      if (this.editor.isEnabled() && this.cameraCtrl.raycastGround(e.clientX, e.clientY, this.cursorGround)) {
-        this.editor.recordClick(this.cursorGround.x, this.cursorGround.z);
-        this.vfx.spawnRing(this.cursorGround.x, this.cursorGround.z, 0.8, PALETTE.apothecaryEmerald, 0.4);
-      }
-
-      if (!this.mapScene) return;
-      this.raycaster.setFromCamera(this.mouseNdc, this.engine.camera);
-
-      // 3. Check tower plots
-      const plotHits = this.raycaster.intersectObjects(this.mapScene.plotHitboxes, false);
-      if (plotHits.length > 0) {
-        const plotId = plotHits[0].object.userData.plotId as string;
-        const existing = this.state.towers.find((t) => t.plotId === plotId);
-        if (existing) {
-          this.radial.openTower(existing.id);
-        } else {
-          const pDef = this.currentMap.towerPlots.find((p) => p.id === plotId)!;
-          this.radial.openEmptyPlot(plotId, pDef.x, pDef.z);
-        }
-        return;
-      }
-
-      // 4. Check village civic plots
-      const vHits = this.raycaster.intersectObjects(this.mapScene.villageHitboxes, false);
-      if (vHits.length > 0) {
-        const vpId = vHits[0].object.userData.villagePlotId as string;
-        this.radial.openVillage(vpId);
-        return;
-      }
-
-      // Clicking empty ground closes radial menu
-      this.radial.close();
-    });
-
-    window.addEventListener('keydown', (e) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      this.audio.unlock();
-
-      if (e.code === 'Escape') {
-        this.armedSpell = null;
-        this.radial.close();
-      } else if (e.code === 'Digit1') {
-        this.armSpell('blood_mist');
-      } else if (e.code === 'Digit2') {
-        this.armSpell('crimson_swoop');
-      } else if (e.code === 'Digit3') {
-        this.armSpell('blood_eclipse');
-      } else if (e.code === 'Digit4') {
-        this.armSpell('coven_verdict');
-      } else if (e.code === 'Space') {
-        e.preventDefault();
-        this.togglePause();
-      } else if (e.code === 'KeyF') {
-        this.toggleSpeed();
-      } else if (e.code === 'KeyN') {
-        if (this.state.phase === 'prep') {
-          startWaveEarlyOrNow(this.state, this.pathing, true);
-          this.radial.close();
-        }
-      } else if (e.code === 'KeyR') {
-        this.cameraCtrl.recenter();
-      } else if (e.code === 'KeyM') {
-        this.audio.toggleMute();
-      }
+function uiState(): HudUiState {
+  const base: HudUiState = { paused, speed, muted: sfx.isMuted(), armedSpell };
+  if (!state) return base;
+  const st = state;
+  const clamp01 = (n: number): number => Math.max(0, Math.min(1, n));
+  base.difficultyName = st.difficulty.name;
+  base.difficultyAccent = st.difficulty.accent;
+  const bosses: BossBarInfo[] = [];
+  for (const e of st.enemies) {
+    if (e.dead) continue;
+    const def = ENEMIES[e.type];
+    if (!def.boss && !def.miniboss) continue;
+    bosses.push({
+      name: def.name + (e.variant !== 'normal' ? ` · ${e.variant}` : ''),
+      hpFrac: clamp01(e.hp / e.maxHp),
+      shieldFrac: e.shieldMax > 0 ? clamp01(e.shield / e.shieldMax) : 0,
+      kind: def.boss ? 'boss' : 'miniboss',
+      enraged: e.enraged,
     });
   }
-
-  private processSimEvents(): void {
-    if (this.state.events.length === 0) return;
-    const events = this.state.events.splice(0, this.state.events.length);
-
-    for (const ev of events) {
-      switch (ev.type) {
-        case 'tower_built':
-          if (ev.x !== undefined && ev.z !== undefined) {
-            this.vfx.spawnBurst(ev.x, 0.7, ev.z, 12, 'crimson', 3.4);
-            this.vfx.spawnRing(ev.x, ev.z, 1.5, PALETTE.crimson, 0.35);
-            this.vfx.spawnConstructionPillar(ev.x, ev.z, PALETTE.crimson);
-          }
-          break;
-        case 'tower_upgraded':
-        case 'village_built':
-        case 'village_upgraded':
-          if (ev.x !== undefined && ev.z !== undefined) {
-            this.vfx.spawnBurst(ev.x, 1.2, ev.z, 16, 'gold', 3.8);
-            this.vfx.spawnRing(ev.x, ev.z, 2.0, PALETTE.covenGold, 0.45);
-            this.vfx.spawnConstructionPillar(ev.x, ev.z, PALETTE.covenGold);
-          }
-          break;
-        case 'tower_sold':
-          if (ev.x !== undefined && ev.z !== undefined && ev.label) {
-            this.vfx.spawnFloatingText(ev.x, 1.6, ev.z, ev.label, '#ffd166');
-            this.vfx.spawnBurst(ev.x, 0.8, ev.z, 10, 'smoke', 2.8);
-          }
-          break;
-        case 'tower_fired':
-          if (ev.kind === 'impale') {
-            this.audio.playImpaleFire();
-            if (ev.x !== undefined && ev.z !== undefined && ev.targetX !== undefined && ev.targetZ !== undefined) {
-              this.vfx.spawnBeam(ev.x, 3.25, ev.z, ev.targetX, 0.72, ev.targetZ, PALETTE.crimsonBright);
-            }
-          } else if (ev.kind === 'prism_beam') {
-            this.audio.playPrismHum(ev.amount ?? 0.5);
-          } else if (ev.kind === 'arbalest') {
-            this.audio.playArbalestShot();
-          } else if (ev.kind === 'spire' || ev.kind === 'bat_roost' || ev.kind === 'reaper_ossuary') {
-            this.audio.playSpireFire();
-          }
-          break;
-        case 'tower_suppressed':
-          if (ev.x !== undefined && ev.z !== undefined) {
-            this.vfx.spawnBurst(ev.x, 2.0, ev.z, 10, 'cyan', 3.4);
-            this.vfx.spawnRing(ev.x, ev.z, 1.4, PALETTE.silverBolt, 0.35);
-            this.vfx.spawnFloatingText(ev.x, 2.8, ev.z, 'SUPPRESSED!', '#9be4ff');
-          }
-          break;
-        case 'chain_arc':
-          this.audio.playChainArc();
-          if (ev.chainPoints && ev.chainPoints.length >= 2) {
-            this.vfx.spawnChainArc(ev.chainPoints);
-          }
-          break;
-        case 'bone_spike':
-          this.audio.playBoneSpike();
-          if (ev.x !== undefined && ev.z !== undefined) {
-            this.vfx.spawnBoneSpikes(ev.x, ev.z, ev.radius ?? 1.6, ev.kind ?? 'crypt');
-          }
-          break;
-        case 'eclipse_meteor':
-          this.audio.playMeteorImpact();
-          this.cameraCtrl.addShake(0.24);
-          if (ev.x !== undefined && ev.z !== undefined && ev.targetX !== undefined && ev.targetZ !== undefined) {
-            this.vfx.spawnEclipseMeteor(ev.x, ev.z, ev.targetX, ev.targetZ, ev.radius ?? 1.9);
-          }
-          break;
-        case 'verdict_nova':
-          this.audio.playVerdictBoom();
-          this.cameraCtrl.addShake(0.75);
-          if (ev.x !== undefined && ev.z !== undefined) {
-            this.vfx.spawnVerdictNova(ev.x, ev.z, ev.radius ?? 4.0);
-          }
-          break;
-        case 'boss_spawned':
-          this.audio.playBossHorn();
-          this.cameraCtrl.addShake(0.45);
-          this.hud.showToast(`BOSS: ${ev.label ?? 'GRAND INQUISITOR'} enters the valley!`, 3.6);
-          if (ev.x !== undefined && ev.z !== undefined) {
-            this.vfx.spawnRing(ev.x, ev.z, 4.5, PALETTE.inquisitorGold, 0.75);
-            this.vfx.flashLight(ev.x, 2.4, ev.z, PALETTE.inquisitorGold, 35, 18, 0.55);
-          }
-          break;
-        case 'boss_pulse':
-          this.audio.playBossHorn();
-          if (ev.x !== undefined && ev.z !== undefined) {
-            this.vfx.spawnRing(ev.x, ev.z, ev.radius ?? 6.2, 0xd4a448, 0.65);
-            this.vfx.spawnBurst(ev.x, 1.4, ev.z, 14, 'gold', 4.4);
-            this.vfx.flashLight(ev.x, 2.0, ev.z, 0xd4a448, 14, 13, 0.3);
-          }
-          break;
-        case 'cauldron_splash':
-          this.audio.playCauldronSplash();
-          if (ev.x !== undefined && ev.z !== undefined) {
-            const isViolet = ev.color === '#a832ff';
-            this.vfx.spawnBurst(ev.x, 0.25, ev.z, 12, isViolet ? 'violet' : 'orange', 3.4);
-            this.vfx.spawnRing(
-              ev.x,
-              ev.z,
-              ev.radius ?? 2.0,
-              isViolet ? PALETTE.clottingViolet : PALETTE.torchFlame,
-              0.38
-            );
-            this.vfx.flashLight(
-              ev.x,
-              0.9,
-              ev.z,
-              isViolet ? PALETTE.clottingViolet : PALETTE.torchFlame,
-              18,
-              9,
-              0.22
-            );
-          }
-          break;
-        case 'obelisk_pulse':
-          if (ev.x !== undefined && ev.z !== undefined) {
-            const col =
-              ev.kind === 'beacon'
-                ? PALETTE.covenGold
-                : ev.kind === 'tithe'
-                ? PALETTE.crimson
-                : PALETTE.clottingViolet;
-            this.vfx.spawnRing(ev.x, ev.z, ev.radius ?? 4.2, col, 0.55);
-          }
-          break;
-        case 'enemy_killed':
-          this.audio.playBloodHarvest();
-          if (ev.x !== undefined && ev.z !== undefined) {
-            const isBoss = ev.kind === 'inquisitor';
-            this.vfx.spawnBurst(ev.x, isBoss ? 1.2 : 0.65, ev.z, isBoss ? 36 : 10, 'death', isBoss ? 6.8 : 3.8);
-            this.vfx.spawnBloodSplatter(ev.x, ev.z, isBoss ? 2.1 : ev.kind === 'knight' ? 1.35 : 0.95);
-            if (isBoss) {
-              this.cameraCtrl.addShake(0.65);
-              this.vfx.spawnRing(ev.x, ev.z, 5.2, PALETTE.inquisitorGold, 0.65);
-              this.vfx.flashLight(ev.x, 2.0, ev.z, PALETTE.crimsonBright, 44, 20, 0.5);
-            }
-            if (ev.amount) {
-              this.vfx.spawnFloatingText(ev.x, isBoss ? 2.3 : 1.35, ev.z, `+${ev.amount}`, '#ff6b85', isBoss);
-            }
-          }
-          break;
-        case 'enemy_executed':
-          if (ev.x !== undefined && ev.z !== undefined) {
-            this.vfx.spawnBurst(ev.x, 0.85, ev.z, 18, 'crimson', 5.2);
-            this.vfx.spawnFloatingText(
-              ev.x,
-              1.9,
-              ev.z,
-              `${ev.label ?? 'EXECUTE!'} +${ev.amount ?? 6}`,
-              '#ffd166',
-              true
-            );
-          }
-          break;
-        case 'blood_tithe_orb':
-          if (ev.x !== undefined && ev.z !== undefined) {
-            this.vfx.spawnBurst(ev.x, 0.9, ev.z, 5, 'crimson', 2.4);
-            this.vfx.spawnFloatingText(ev.x, 1.65, ev.z, 'TITHE', '#ff1e42');
-          }
-          break;
-        case 'enemy_reached_gate':
-          this.audio.playGateHit();
-          this.cameraCtrl.addShake(0.45);
-          this.vfx.spawnBurst(
-            this.currentMap.villageGateAnchor.x,
-            1.4,
-            this.currentMap.villageGateAnchor.z,
-            16,
-            'orange',
-            4.2
-          );
-          this.vfx.spawnFloatingText(
-            this.currentMap.villageGateAnchor.x,
-            2.6,
-            this.currentMap.villageGateAnchor.z,
-            `-${ev.amount ?? 1} HP`,
-            '#ff4f6c',
-            true
-          );
-          break;
-        case 'footstep_dust':
-          if (ev.x !== undefined && ev.z !== undefined) {
-            this.vfx.spawnRing(ev.x, ev.z, ev.radius ?? 0.55, 0x8088a0, 0.25);
-          }
-          break;
-        case 'spell_cast':
-          if (ev.kind === 'blood_mist' && ev.x !== undefined && ev.z !== undefined) {
-            this.audio.playBloodMist();
-            this.vfx.spawnBurst(ev.x, 0.45, ev.z, 18, 'crimson', 3.8);
-            this.vfx.flashLight(ev.x, 1.8, ev.z, PALETTE.crimson, 24, 13, 0.4);
-          } else if (ev.kind === 'crimson_swoop' && ev.x !== undefined && ev.z !== undefined) {
-            this.audio.playCrimsonSwoop();
-            this.cameraCtrl.addShake(0.58);
-            this.vfx.spawnCrimsonSlash(ev.x, ev.z, ev.angle ?? 0);
-          } else if (ev.kind === 'blood_eclipse' && ev.x !== undefined && ev.z !== undefined) {
-            this.audio.playBloodEclipseCast();
-            this.cameraCtrl.addShake(0.35);
-            this.vfx.spawnRing(ev.x, ev.z, ev.radius ?? 4.4, PALETTE.crimson, 0.65);
-            this.vfx.flashLight(ev.x, 4.2, ev.z, PALETTE.bloodMoon, 38, 22, 0.55);
-          }
-          break;
-        case 'wave_start':
-          this.audio.playWarcampHorn(this.state.warcampStage);
-          this.hud.showToast(`Wave ${ev.amount} — ${ev.label ?? ''}`, 2.4);
-          break;
-        case 'warcamp_upgrade':
-          if (ev.stage) {
-            this.hud.showToast(
-              `Warcamp Fortified: ${WARCAMP_STAGE_NAMES[ev.stage]}!`,
-              3.4
-            );
-          }
-          break;
-        case 'income_popup':
-          if (ev.label) {
-            this.vfx.spawnFloatingText(
-              this.currentMap.villageGateAnchor.x,
-              3.2,
-              this.currentMap.villageGateAnchor.z,
-              ev.label,
-              ev.color ?? '#ffd166',
-              true
-            );
-          }
-          break;
-        case 'victory':
-          this.audio.playVictory();
-          this.radial.close();
-          markMapCompleted(this.currentMap.id);
-          this.overlays.showEndModal(
-            this.state,
-            true,
-            () => this.loadMap(this.currentMap, false),
-            () => this.showTitle()
-          );
-          break;
-        case 'defeat':
-          this.audio.playDefeat();
-          this.radial.close();
-          this.overlays.showEndModal(
-            this.state,
-            false,
-            () => this.loadMap(this.currentMap, false),
-            () => this.showTitle()
-          );
-          break;
-        default:
-          break;
-      }
-    }
+  // Stable sort: full bosses first (spawn order), then minibosses.
+  bosses.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'boss' ? -1 : 1));
+  base.bosses = bosses;
+  const remain = st.bloodMoonUntil - st.clock;
+  if (remain > 0) {
+    const full = SPELL_BLOODMOON.duration + st.meta.bloodMoonDuration;
+    base.bloodMoonFrac = clamp01(remain / Math.max(1, full));
   }
-
-  private loop(nowMs: number): void {
-    this.rafId = requestAnimationFrame((t) => this.loop(t));
-    const rawDt = Math.min(GAME_CONFIG.MAX_FRAME_DT, Math.max(0, (nowMs - this.lastFrameMs) / 1000));
-    this.lastFrameMs = nowMs;
-    this.realTime += rawDt;
-
-    // Camera stays responsive even while paused or on title screen
-    this.cameraCtrl.update(rawDt);
-
-    // Subtle slow sway on title screen for cinematic ambience
-    if (this.state.phase === 'title') {
-      // keep map centered nicely
-    }
-
-    // Fixed-timestep simulation loop
-    const simMult = this.state.phase === 'prep' || this.state.phase === 'wave' ? this.state.simSpeed : 0;
-    if (simMult > 0) {
-      this.accumulator += rawDt * simMult;
-      while (this.accumulator >= GAME_CONFIG.FIXED_DT) {
-        this.accumulator -= GAME_CONFIG.FIXED_DT;
-        this.state.elapsedTime += GAME_CONFIG.FIXED_DT;
-        updateSpells(this.state, GAME_CONFIG.FIXED_DT);
-        updateWaveManager(this.state, this.pathing, GAME_CONFIG.FIXED_DT);
-        stepCombatSimulation(this.state, this.pathing, GAME_CONFIG.FIXED_DT);
-      }
-    }
-
-    this.processSimEvents();
-
-    // Update spell targeting reticle
-    if (this.armedSpell && this.cursorValid) {
-      const def = SPELL_DEFS[this.armedSpell];
-      const angle =
-        this.armedSpell === 'crimson_swoop'
-          ? this.pathing.findNearestRoadTangent(this.cursorGround.x, this.cursorGround.z).angle
-          : 0;
-      this.vfx.updateSpellReticle(
-        this.armedSpell,
-        this.cursorGround.x,
-        this.cursorGround.z,
-        def.radius,
-        angle
-      );
-    } else {
-      this.vfx.updateSpellReticle(null, 0, 0, 1);
-    }
-
-    if (this.mapScene) {
-      this.sceneSync.sync(this.state, this.currentMap, this.mapScene, this.engine.camera, this.realTime, rawDt);
-    }
-    this.vfx.update(rawDt);
-    this.hud.update(this.state, this.armedSpell, this.audio.isMuted(), rawDt);
-    this.radial.update(this.state);
-
-    this.engine.render();
+  const veilRemain = st.veilUntil - st.clock;
+  if (veilRemain > 0) {
+    const veilFull = SPELL_VEIL.duration * (1 + 0.2 * (st.meta.spellPower ?? 0));
+    base.veilFrac = clamp01(veilRemain / Math.max(1, veilFull));
   }
+  return base;
+}
 
-  public dispose(): void {
-    cancelAnimationFrame(this.rafId);
-    this.mapScene?.dispose();
-    this.sceneSync.dispose();
-    this.vfx.dispose();
-    this.factory.dispose();
-    this.cameraCtrl.dispose();
-    this.radial.dispose();
-    this.hud.dispose();
-    this.overlays.dispose();
-    this.editor.dispose();
-    this.engine.dispose();
+function resetHoverState(): void {
+  warcampHoverActive = false;
+  lastHover.inCanvas = false;
+  overlays.hideWaveCard();
+}
+
+function isFormTarget(t: EventTarget | null): boolean {
+  if (!(t instanceof HTMLElement)) return false;
+  const tag = t.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t.isContentEditable;
+}
+
+function clampSpellPoint(x: number, z: number): [number, number] {
+  if (!state) return [x, z];
+  const b = state.map.hvBounds;
+  const [h, v] = worldToHv(x, z);
+  const hc = Math.min(Math.max(h, b.minH + 0.4), b.maxH - 0.4);
+  const vc = Math.min(Math.max(v, b.minV + 0.4), b.maxV - 0.4);
+  return hvToWorld(hc, vc);
+}
+
+/* ================================================================== */
+/* World lifecycle                                                     */
+/* ================================================================== */
+
+function disposeActiveWorld(): void {
+  overlays.hideWaveCard();
+  overlays.hideEnd();
+  overlays.hideTitle();
+  radial.close();
+  stopAudioLoops();
+  if (cameraCtrl) {
+    cameraCtrl.dispose();
+    cameraCtrl = null;
+  }
+  if (world) {
+    world.dispose();
+    world = null;
+  }
+  state = null;
+  pendingEnd = null;
+  titleInGame = false;
+  accumulator = 0;
+  musicLevel = -1;
+  resetHoverState();
+  worldToken++;
+}
+
+/** Title screen backed by a live animated diorama of Lantern Hollow. */
+function loadTitleWorld(screen: TitleScreen = 'title'): void {
+  disposeActiveWorld();
+  mode = 'title';
+  titleScreen = screen;
+  paused = false;
+  speed = 1;
+  armedSpell = null;
+  currentMapId = 'lantern_hollow';
+  document.body.classList.remove('spell-armed');
+
+  const map = MAPS.lantern_hollow;
+  world = new WorldView(engine, map, vfxOverlay, { showcase: true });
+  engine.setScene(world.scene);
+  cameraCtrl = new CameraController(engine, engine.canvas, map, {
+    onHover: handleHover,
+    onHoverEnd: handleHoverEnd,
+  });
+  cameraCtrl.shakeEnabled = profile.settings.shake;
+  cameraCtrl.autoPan = {
+    enabled: true,
+    centerX: map.cameraStart.x,
+    centerZ: map.cameraStart.z,
+    radiusX: 2.1,
+    radiusZ: 1.15,
+    speed: 0.085,
+    viewHeight: map.cameraStart.viewHeight * 0.97,
+  };
+
+  hud.setHidden(true);
+  overlays.showTitle(screen, false, profile);
+  editor?.setMap(map);
+  resetHoverState();
+
+  sfx.startMusic('title');
+  sfx.startAmbience(map.theme);
+  sfx.setMusicIntensity(0.12, 1, false);
+}
+
+/** Fresh match for the chosen map with current difficulty & Codex bonuses. */
+function startMap(mapId: MapId): void {
+  if (!isMapUnlocked(profile, mapId)) {
+    sfx.playError();
+    return;
+  }
+  disposeActiveWorld();
+  mode = 'playing';
+  titleScreen = 'maps';
+  currentMapId = mapId;
+  profile.selectedMapId = mapId;
+  saveProfile(profile);
+
+  const map = MAPS[mapId];
+  const difficulty = resolveDifficulty(profile.difficultyId, profile.customSliders);
+  const meta = bonusesForProfile(profile);
+  const spellSlots = loadoutForProfile(profile);
+  state = createGameState(map, { difficulty, meta, spellSlots });
+  paused = false;
+  speed = 1;
+  accumulator = 0;
+  armedSpell = null;
+  titleInGame = false;
+  pendingEnd = null;
+  lastGateToastAt = -1e9;
+  lastSmiteToastAt = -1e9;
+  lastSummonToastAt = -1e9;
+
+  world = new WorldView(engine, map, vfxOverlay, { showcase: false });
+  engine.setScene(world.scene);
+  cameraCtrl = new CameraController(engine, engine.canvas, map, {
+    onClick: handleCanvasClick,
+    onRightClick: handleCanvasRightClick,
+    onHover: handleHover,
+    onHoverEnd: handleHoverEnd,
+  });
+  cameraCtrl.shakeEnabled = profile.settings.shake;
+
+  document.body.classList.remove('spell-armed');
+  overlays.hideEnd();
+  overlays.hideTitle();
+  overlays.hideWaveCard();
+  editor?.setMap(map);
+  resetHoverState();
+
+  hud.reset();
+  hud.setHidden(false);
+  hud.show();
+  hud.update(state, uiState());
+  hud.toast(
+    `Defend ${map.name} · ${difficulty.name} — build on the octagonal plots, then press N to begin Wave 1.`,
+    'info',
+  );
+
+  sfx.startMusic('battle');
+  sfx.startAmbience(map.theme);
+  sfx.setMusicIntensity(0.2, 1, false);
+  // Drain anything emitted during setup.
+  processEvents(drainEvents(state));
+}
+
+function openInGameMapSelect(): void {
+  if (mode !== 'playing' || !state || titleInGame || overlays.isEndOpen()) return;
+  titleInGame = true;
+  paused = true;
+  accumulator = 0;
+  cancelSpellArm();
+  radial.close();
+  resetHoverState();
+  hud.setHidden(true);
+  overlays.showTitle('maps', true, profile);
+  sfx.playUiClick();
+}
+
+function resumeFromInGameSelect(): void {
+  if (mode !== 'playing' || overlays.isEndOpen()) return;
+  sfx.playUiClick();
+  overlays.hideTitle();
+  if (titleInGame) {
+    titleInGame = false;
+    hud.setHidden(false);
+    paused = false;
+    accumulator = 0;
   }
 }
 
-window.addEventListener('DOMContentLoaded', () => {
-  new CrimsonHearthApp();
-});
+/* ================================================================== */
+/* HUD actions                                                         */
+/* ================================================================== */
+
+function handleStartWave(): void {
+  if (mode !== 'playing' || !state || titleInGame || overlays.isEndOpen()) return;
+  if (state.phase !== 'interwave') return;
+  paused = false;
+  accumulator = 0;
+  cancelSpellArm();
+  const ok = startWave(state, true);
+  if (ok) processEvents(drainEvents(state));
+}
+
+function togglePause(): void {
+  if (mode !== 'playing' || !state || titleInGame || overlays.isEndOpen()) return;
+  if (state.phase === 'victory' || state.phase === 'defeat') return;
+  paused = !paused;
+  if (paused) accumulator = 0;
+  sfx.playUiClick();
+}
+
+function toggleSpeed(): void {
+  if (mode !== 'playing' || titleInGame || overlays.isEndOpen()) return;
+  speed = speed === 1 ? 2 : 1;
+  sfx.playUiClick();
+}
+
+function toggleMute(): void {
+  const muted = sfx.toggleMute();
+  if (!muted) sfx.playUiClick();
+  hud.toast(muted ? 'Audio muted' : 'Audio unmuted', 'info');
+}
+
+function toggleSpell(spell: SpellId): void {
+  if (mode !== 'playing' || !state || titleInGame || overlays.isEndOpen()) return;
+  if (state.phase === 'victory' || state.phase === 'defeat') return;
+
+  // Blood Moon, Sanguine Pact and Umbral Veil are global: cast immediately with no ground targeting.
+  if (spell === 'bloodmoon' || spell === 'pact' || spell === 'veil') {
+    const cd = state.spells[spell].cooldown;
+    if (cd > 0) {
+      sfx.playError();
+      hud.toast(`${SPELLS[spell].name} is on cooldown — ${Math.ceil(cd)}s`, 'warn');
+      return;
+    }
+    const gate = state.map.villageGateAnchor;
+    castSpellAt(spell, gate.x, gate.z);
+    return;
+  }
+
+  if (armedSpell === spell) {
+    cancelSpellArm();
+    sfx.playUiClick();
+    return;
+  }
+  const cd = state.spells[spell].cooldown;
+  if (cd > 0) {
+    sfx.playError();
+    hud.toast(`${SPELLS[spell].name} is on cooldown — ${Math.ceil(cd)}s`, 'warn');
+    return;
+  }
+  // Arm spell: close any radial menu & show the ground reticle.
+  radial.close();
+  overlays.hideWaveCard();
+  warcampHoverActive = false;
+  armedSpell = spell;
+  document.body.classList.add('spell-armed');
+  hud.setSpellArmed(spell);
+  sfx.playUiClick();
+  if (world) {
+    world.vfx.resetRangeStyle();
+    world.vfx.hideRange();
+    world.vfx.hideSwoopReticle();
+  }
+  updateArmedReticle();
+}
+
+function cancelSpellArm(): void {
+  if (!armedSpell) return;
+  armedSpell = null;
+  document.body.classList.remove('spell-armed');
+  hud.setSpellArmed(null);
+  if (world) {
+    world.vfx.resetRangeStyle();
+    world.vfx.hideRange();
+    world.vfx.hideSwoopReticle();
+  }
+}
+
+function castSpellAt(spell: SpellId, x: number, z: number): void {
+  if (!state) return;
+  const ok = tryCastSpell(state, spell, x, z);
+  processEvents(drainEvents(state));
+  if (ok || state.spells[spell].cooldown > 0) {
+    if (armedSpell === spell) {
+      armedSpell = null;
+      document.body.classList.remove('spell-armed');
+      hud.setSpellArmed(null);
+      if (world) {
+        world.vfx.resetRangeStyle();
+        world.vfx.hideRange();
+        world.vfx.hideSwoopReticle();
+      }
+    }
+  }
+}
+
+function handleHudWaveHover(show: boolean, anchor: HTMLElement | null): void {
+  if (mode !== 'playing' || !state || titleInGame || overlays.isEndOpen()) {
+    overlays.hideWaveCard();
+    return;
+  }
+  if (show) {
+    warcampHoverActive = false;
+    overlays.showWaveCard(upcomingWaveNumber(state), anchor);
+  } else if (!warcampHoverActive) {
+    overlays.hideWaveCard();
+  }
+}
+
+/* ================================================================== */
+/* Radial menu actions                                                 */
+/* ================================================================== */
+
+function doRadialBuild(plotId: string, type: TowerType): void {
+  if (!state) return;
+  const res = buildTower(state, plotId, type);
+  processEvents(drainEvents(state));
+  if (res.ok) {
+    const tw = towerAtPlot(state, plotId);
+    if (tw) radial.openTower(tw.id, state);
+  }
+}
+
+function doRadialUpgrade(towerId: string): void {
+  if (!state) return;
+  upgradeTower(state, towerId);
+  processEvents(drainEvents(state));
+  if (radial.isOpen()) radial.refresh(state);
+}
+
+function doRadialSpecialize(towerId: string, branch: TowerBranch): void {
+  if (!state) return;
+  specializeTower(state, towerId, branch);
+  processEvents(drainEvents(state));
+  if (radial.isOpen()) radial.refresh(state);
+}
+
+function doRadialCycleTargeting(towerId: string): void {
+  if (!state) return;
+  cycleTowerTargeting(state, towerId);
+  if (radial.isOpen()) radial.refresh(state);
+}
+
+function doRadialSell(towerId: string): void {
+  if (!state) return;
+  const res = sellTower(state, towerId);
+  processEvents(drainEvents(state));
+  if (res.ok) {
+    radial.close();
+  } else if (radial.isOpen()) {
+    radial.refresh(state);
+  }
+}
+
+function doRadialCivic(plotId: string): void {
+  if (!state) return;
+  buildOrUpgradeCivic(state, plotId);
+  processEvents(drainEvents(state));
+  if (radial.isOpen()) radial.refresh(state);
+}
+
+/* ================================================================== */
+/* Canvas pointer handling (via CameraController callbacks)            */
+/* ================================================================== */
+
+function handleCanvasClick(clientX: number, clientY: number): void {
+  if (mode !== 'playing' || !state || titleInGame || overlays.isEndOpen()) return;
+  if (!world) return;
+
+  if (editor && editor.isCapturingClicks()) {
+    const g = engine.groundPointFromClient(clientX, clientY);
+    if (g) {
+      editor.recordClick(g.x, g.z);
+      sfx.playUiClick();
+    }
+    return;
+  }
+
+  if (state.phase === 'victory' || state.phase === 'defeat') return;
+
+  if (armedSpell) {
+    const g = engine.groundPointFromClient(clientX, clientY);
+    if (g) castSpellAt(armedSpell, g.x, g.z);
+    return;
+  }
+
+  // Pick the closest projected plot (tower plot or village civic plot).
+  let bestKind: 'tower' | 'village' | null = null;
+  let bestId = '';
+  let bestScore = 1;
+  for (const p of state.map.towerPlots) {
+    const occupied = state.towers.some((t) => t.plotId === p.id);
+    const s = engine.projectToScreen(p.x, occupied ? 2.0 : 0.7, p.z);
+    const score = Math.hypot(clientX - s.x, clientY - s.y) / (occupied ? 64 : 56);
+    if (score < bestScore) {
+      bestScore = score;
+      bestKind = 'tower';
+      bestId = p.id;
+    }
+  }
+  for (const vp of state.map.villagePlots) {
+    const s = engine.projectToScreen(vp.x, 1.2, vp.z);
+    const score = Math.hypot(clientX - s.x, clientY - s.y) / 60;
+    if (score < bestScore) {
+      bestScore = score;
+      bestKind = 'village';
+      bestId = vp.id;
+    }
+  }
+
+  if (bestKind === 'tower') {
+    const tw = towerAtPlot(state, bestId);
+    if (tw) radial.openTower(tw.id, state);
+    else radial.openBuild(bestId, state);
+    overlays.hideWaveCard();
+    sfx.playUiClick();
+  } else if (bestKind === 'village') {
+    radial.openVillage(bestId, state);
+    overlays.hideWaveCard();
+    sfx.playUiClick();
+  } else {
+    radial.close();
+  }
+}
+
+function handleCanvasRightClick(_clientX: number, _clientY: number): void {
+  if (mode !== 'playing' || titleInGame || overlays.isEndOpen()) return;
+  if (armedSpell) {
+    cancelSpellArm();
+    sfx.playUiClick();
+    return;
+  }
+  if (radial.isOpen()) {
+    radial.close();
+    sfx.playUiClick();
+  }
+}
+
+function handleHover(clientX: number, clientY: number, ground: THREE.Vector3 | null): void {
+  lastHover.inCanvas = true;
+  lastHover.x = clientX;
+  lastHover.y = clientY;
+  if (editor) editor.updateCursor(ground ? ground.x : null, ground ? ground.z : null);
+
+  if (mode !== 'playing' || !state || titleInGame || overlays.isEndOpen()) return;
+
+  // Warcamp hover card (inter-wave only): hover near the camp compound.
+  if (state.phase === 'interwave' && !(editor && editor.isCapturingClicks())) {
+    const camp = state.map.warcampAnchor;
+    const scr = engine.projectToScreen(camp.x, 0.9, camp.z);
+    const near = Math.hypot(clientX - scr.x, clientY - scr.y) < 132;
+    if (near) {
+      warcampHoverActive = true;
+      overlays.showWaveCard(upcomingWaveNumber(state), { x: clientX, y: clientY });
+    } else if (warcampHoverActive) {
+      warcampHoverActive = false;
+      overlays.hideWaveCard();
+    }
+  } else if (warcampHoverActive) {
+    warcampHoverActive = false;
+    overlays.hideWaveCard();
+  }
+}
+
+function handleHoverEnd(): void {
+  lastHover.inCanvas = false;
+  if (editor) editor.updateCursor(null, null);
+  if (warcampHoverActive) {
+    warcampHoverActive = false;
+    overlays.hideWaveCard();
+  }
+  if (armedSpell && world) {
+    world.vfx.resetRangeStyle();
+    world.vfx.hideRange();
+    world.vfx.hideSwoopReticle();
+  }
+}
+
+function updateArmedReticle(): void {
+  if (mode !== 'playing' || !state || !world || !armedSpell || titleInGame) return;
+  if (!lastHover.inCanvas) {
+    world.vfx.hideRange();
+    world.vfx.hideSwoopReticle();
+    return;
+  }
+  const g = engine.groundPointFromClient(lastHover.x, lastHover.y);
+  if (!g) return;
+  const [cx, cz] = clampSpellPoint(g.x, g.z);
+  if (armedSpell === 'mist') {
+    world.vfx.resetRangeStyle();
+    world.vfx.hideRange();
+    world.vfx.hideSwoopReticle();
+    world.vfx.showMistReticle(cx, cz);
+  } else if (armedSpell === 'flock') {
+    world.vfx.resetRangeStyle();
+    world.vfx.hideRange();
+    world.vfx.hideSwoopReticle();
+    world.vfx.showMistReticle(cx, cz, SPELL_FLOCK.radius);
+  } else if (armedSpell === 'nova') {
+    world.vfx.hideSwoopReticle();
+    world.vfx.resetRangeStyle();
+    world.vfx.showRange(cx, cz, SPELL_NOVA.radius, '#FF3860');
+  } else if (armedSpell === 'meteor') {
+    world.vfx.hideSwoopReticle();
+    world.vfx.resetRangeStyle();
+    world.vfx.showRange(cx, cz, SPELL_METEOR.radius, '#FF5A2A');
+  } else {
+    world.vfx.resetRangeStyle();
+    world.vfx.hideRange();
+    const hit = nearestLanePoint(getMapLanes(state.map), cx, cz);
+    world.vfx.showSwoopReticle(cx, cz, hit.angle);
+  }
+}
+
+/* ================================================================== */
+/* Simulation events → audio / VFX / HUD                               */
+/* ================================================================== */
+
+function armoredOrElite(enemyType: string): boolean {
+  return (
+    enemyType === 'knight' ||
+    enemyType === 'witch_hunter' ||
+    enemyType === 'paladin' ||
+    enemyType === 'battering_ram' ||
+    enemyType === 'inquisitor' ||
+    enemyType === 'crusader' ||
+    enemyType === 'seraph' ||
+    enemyType === 'cleric'
+  );
+}
+
+function processEvents(events: GameEvent[]): void {
+  if (!state || !world) return;
+  const vfx = world.vfx;
+  for (const ev of events) {
+    switch (ev.type) {
+      case 'towerBuilt':
+        sfx.playBuild();
+        vfx.dustBurst(ev.x, ev.z, 1.0, false);
+        break;
+      case 'towerUpgraded':
+        sfx.playUpgrade();
+        vfx.dustBurst(ev.x, ev.z, 1.15, false);
+        vfx.risingMotes(ev.x, ev.z, 1.1, tmpColorGold, 9);
+        break;
+      case 'towerSold':
+        sfx.playSell();
+        vfx.dustBurst(ev.x, ev.z, 0.9, false);
+        hud.toast(`Tower sold · +${ev.refund} Blood`, 'gold');
+        break;
+      case 'towerDenied':
+        sfx.playError();
+        hud.toast(ev.reason, 'warn');
+        break;
+      case 'spireShot':
+        if (ev.heavy) {
+          sfx.playImpaleFire();
+          cameraCtrl?.addShake(0.035);
+        } else {
+          sfx.playSpireFire();
+        }
+        break;
+      case 'batsVolley':
+        sfx.playBatsVolley();
+        break;
+      case 'cauldronLob':
+        break;
+      case 'cauldronImpact':
+        sfx.playCauldronSplash();
+        vfx.cauldronExplosion(ev.x, ev.z, ev.radius, ev.colorKind, ev.branch);
+        cameraCtrl?.addShake(0.05);
+        break;
+      case 'beamStart':
+        sfx.playBeamStart(ev.branch);
+        cameraCtrl?.addShake(ev.branch === 'A' ? 0.05 : 0.025);
+        break;
+      case 'beamEnd':
+        sfx.playBeamStop();
+        break;
+      case 'teslaZap':
+        sfx.playTeslaZap(ev.heavy);
+        vfx.teslaZap(ev.points, ev.heavy);
+        cameraCtrl?.addShake(ev.heavy ? 0.05 : 0.025);
+        break;
+      case 'ballistaShot':
+        sfx.playBallistaFire(ev.heavy, ev.repeater);
+        if (ev.heavy) cameraCtrl?.addShake(0.06);
+        break;
+      case 'flamePulse':
+        sfx.playFurnacePulse(ev.branch);
+        vfx.flamePulse(ev.towerId, ev.x, ev.z, ev.angle, ev.branch);
+        break;
+      case 'towerDisabled':
+        sfx.playTowerDisabled(ev.source);
+        vfx.towerDisabled(ev.x, ev.z, ev.fromX, ev.fromZ, ev.source);
+        if (ev.source === 'inquisitor') {
+          cameraCtrl?.addShake(0.14);
+          const nowMs = performance.now();
+          if (nowMs - lastSmiteToastAt > 1600) {
+            lastSmiteToastAt = nowMs;
+            hud.toast('The Grand Inquisitor smites a tower offline!', 'warn');
+          }
+        }
+        break;
+      case 'shieldBreak':
+        sfx.playShieldBreak();
+        vfx.shieldBreak(ev.x, ev.z);
+        break;
+      case 'shieldRecharge':
+        sfx.playShieldRecharge();
+        vfx.shieldRecharge(ev.x, ev.z);
+        break;
+      case 'enemyHaste':
+        sfx.playEnemyHaste();
+        vfx.enemyHastePulse(ev.x, ev.z, ev.radius);
+        break;
+      case 'bossSpawn':
+        sfx.playBossSpawn();
+        vfx.bossSpawn(ev.x, ev.z);
+        cameraCtrl?.addShake(ev.enemyType === 'seraph' ? 0.55 : 0.4);
+        hud.toast(`${ENEMIES[ev.enemyType].name} enters the battlefield!`, 'crimson');
+        break;
+      case 'bossDeath':
+        sfx.playBossDeath();
+        vfx.bossDeath(ev.x, ev.z);
+        cameraCtrl?.addShake(ev.enemyType === 'seraph' ? 0.7 : 0.5);
+        hud.toast(`${ENEMIES[ev.enemyType].name} is slain!`, 'gold');
+        break;
+      case 'minibossSpawn':
+        sfx.playMinibossSpawn();
+        vfx.minibossSpawn(ev.x, ev.z);
+        cameraCtrl?.addShake(0.22);
+        hud.toast(`${ENEMIES[ev.enemyType].name} — the vanguard's champion enters the field!`, 'gold');
+        break;
+      case 'enrage':
+        sfx.playEnrage();
+        vfx.seraphEnrage(ev.x, ev.z);
+        cameraCtrl?.addShake(0.45);
+        hud.toast(`${ENEMIES[ev.enemyType].name} ignites — DAYBREAK!`, 'crimson');
+        break;
+      case 'summon': {
+        sfx.playSummon();
+        vfx.seraphSummon(ev.x, ev.z);
+        const nowMs = performance.now();
+        if (nowMs - lastSummonToastAt > 4000) {
+          lastSummonToastAt = nowMs;
+          hud.toast(`The ${ENEMIES[ev.enemyType].name} summons reinforcements!`, 'warn');
+        }
+        break;
+      }
+      case 'enemyDied':
+        sfx.playBloodHarvest();
+        if (ev.enemyType === 'zealot') sfx.playZealotDeath();
+        vfx.enemyDeath(ev.x, ev.z, ev.enemyType);
+        if (profile.settings.damageNumbers) vfx.spawnBloodPopup(ev.x, ev.z, ev.blood, ev.titheBonus);
+        if (armoredOrElite(ev.enemyType) || ev.variant === 'elite') {
+          vfx.spawnBloodOrb(ev.x, ev.z);
+        }
+        break;
+      case 'enemyLeaked': {
+        sfx.playGateHit();
+        world.gateImpact();
+        cameraCtrl?.addShake(ev.damage >= 4 ? 0.5 : 0.34);
+        vfx.gateImpact(ev.x, ev.z);
+        vfx.spawnPopup(`-${ev.damage} Gate`, ev.x, ev.z, 'warn');
+        const nowMs = performance.now();
+        if (nowMs - lastGateToastAt > 1300) {
+          lastGateToastAt = nowMs;
+          hud.toast(
+            `The humans broke through! Gate −${ev.damage} (${ev.gateHp}/${state.gateMaxHp} HP left)`,
+            'warn',
+          );
+        }
+        break;
+      }
+      case 'execute':
+        sfx.playExecute();
+        vfx.executeBurst(ev.x, ev.z);
+        cameraCtrl?.addShake(0.07);
+        break;
+      case 'popup':
+        vfx.spawnPopup(ev.text, ev.x, ev.z, ev.style);
+        break;
+      case 'bloodOrb':
+        vfx.spawnBloodOrb(ev.x, ev.z);
+        break;
+      case 'waveStart': {
+        sfx.playWarcampHorn(ev.stage);
+        cameraCtrl?.addShake(ev.stage >= 2 ? 0.22 : 0.12);
+        const totalWaves = waveCountForMap(state.map.id);
+        const climactic = waveDef(ev.wave).groups.some((g) => ENEMIES[g.type].boss || ENEMIES[g.type].miniboss);
+        hud.toast(
+          `Wave ${ev.wave} / ${totalWaves} — ${waveDef(ev.wave).title}`,
+          climactic || ev.wave >= totalWaves - 1 ? 'crimson' : 'gold',
+        );
+        break;
+      }
+      case 'waveComplete':
+        sfx.playWaveComplete();
+        hud.toast(`Wave ${ev.wave} cleared!`, 'gold');
+        break;
+      case 'warcampUpgraded':
+        sfx.playUpgrade();
+        cameraCtrl?.addShake(0.2);
+        hud.toast(`${warcampStageName(ev.stage)} — the warcamp transforms!`, ev.stage === 3 ? 'crimson' : 'gold');
+        break;
+      case 'civicBuilt': {
+        const vp = state.map.villagePlots.find((v) => v.id === ev.plotId);
+        const px = vp?.x ?? state.map.villageGateAnchor.x;
+        const pz = vp?.z ?? state.map.villageGateAnchor.z;
+        if (ev.level >= 2) sfx.playUpgrade();
+        else sfx.playBuild();
+        vfx.dustBurst(px, pz, 1.35, false);
+        vfx.risingMotes(px, pz, 1.15, tmpColorGold, 12);
+        const bdef = BUILDINGS[ev.buildingType];
+        hud.toast(`${bdef.name} ${ev.level === 1 ? 'built' : 'upgraded'}!`, 'gold');
+        break;
+      }
+      case 'civicIncome': {
+        if (ev.total > 0 || ev.repaired > 0) {
+          sfx.playIncome();
+          for (const entry of ev.entries) {
+            vfx.spawnPopup(`+${entry.income}`, entry.x, entry.z, 'blood');
+            vfx.spawnBloodOrb(entry.x, entry.z);
+          }
+          if (ev.repaired > 0) {
+            const gate = state.map.villageGateAnchor;
+            vfx.spawnPopup(`+${ev.repaired} Gate Repaired`, gate.x, gate.z, 'income');
+            vfx.risingMotes(gate.x, gate.z, 1.0, tmpColorGold, 8);
+          }
+          const parts: string[] = [];
+          if (ev.total > 0) parts.push(`Village income +${ev.total} Blood`);
+          if (ev.repaired > 0) parts.push(`Gate repaired +${ev.repaired}`);
+          hud.toast(parts.join(' · '), 'gold');
+        }
+        break;
+      }
+      case 'spellCast':
+        if (ev.spell === 'mist') {
+          sfx.playBloodMist();
+          vfx.spellMistCast(ev.x, ev.z, SPELL_MIST.radius);
+          cameraCtrl?.addShake(0.06);
+        } else if (ev.spell === 'swoop') {
+          sfx.playCrimsonSwoop();
+          vfx.spellSwoopCast(ev.x, ev.z, ev.angle);
+          cameraCtrl?.addShake(0.25);
+        } else if (ev.spell === 'nova') {
+          sfx.playNovaCast();
+          vfx.spellNovaCast(ev.x, ev.z, SPELL_NOVA.radius);
+          cameraCtrl?.addShake(0.3);
+        } else if (ev.spell === 'bloodmoon') {
+          sfx.playBloodMoonCast();
+          vfx.spellBloodMoonCast(ev.x, ev.z);
+          cameraCtrl?.addShake(0.15);
+          hud.toast('The Blood Moon rises! +40% attack speed · enemies slowed · +25% kill Blood', 'crimson');
+        } else if (ev.spell === 'flock') {
+          sfx.playFlockCast();
+          vfx.spellFlockCast(ev.x, ev.z, SPELL_FLOCK.radius);
+          cameraCtrl?.addShake(0.06);
+        } else if (ev.spell === 'meteor') {
+          sfx.playMeteorCast();
+          vfx.spellMeteorCast(ev.x, ev.z, SPELL_METEOR.radius);
+          cameraCtrl?.addShake(0.45);
+        } else if (ev.spell === 'pact') {
+          sfx.playPactCast();
+          vfx.spellPactCast(ev.x, ev.z);
+          cameraCtrl?.addShake(0.08);
+        } else {
+          sfx.playVeilCast();
+          vfx.spellVeilCast(ev.x, ev.z);
+          cameraCtrl?.addShake(0.15);
+          hud.toast('Umbral Veil shrouds the field! +30% range · +20% crit · slow & disable immunity', 'info');
+        }
+        break;
+      case 'spellReady':
+        sfx.playUiClick();
+        break;
+      case 'spellDenied':
+        sfx.playError();
+        hud.toast(ev.reason, 'warn');
+        break;
+      case 'gameOver': {
+        cancelSpellArm();
+        radial.close();
+        overlays.hideWaveCard();
+        warcampHoverActive = false;
+        const essence = computeEssenceReward(
+          ev.result,
+          state.stats,
+          state.difficulty,
+          state.meta,
+          state.gateHp,
+          state.gateMaxHp,
+        );
+        recordRun(profile, {
+          mapId: state.map.id,
+          result: ev.result,
+          stats: state.stats,
+          gateHp: state.gateHp,
+          difficulty: state.difficulty,
+          essence,
+        });
+        markMapCompleted(state.map.id);
+        pendingEnd = { result: ev.result, timer: ev.result === 'victory' ? 1.5 : 1.15, essence };
+        stopAudioLoops();
+        if (ev.result === 'victory') {
+          sfx.playVictory();
+          sfx.startMusic('victory');
+        } else {
+          sfx.playDefeat();
+          sfx.startMusic('defeat');
+        }
+        accReset();
+        break;
+      }
+      default:
+        break;
+    }
+  }
+}
+
+function accReset(): void {
+  accumulator = 0;
+}
+
+/* ================================================================== */
+/* Global hotkeys                                                      */
+/* ================================================================== */
+
+/** Maps hotkey digits 1-4 to the 0-based slot index of the current 4-slot spell loadout. */
+function spellSlotForKey(code: string): number | null {
+  switch (code) {
+    case 'Digit1':
+    case 'Numpad1':
+      return 0;
+    case 'Digit2':
+    case 'Numpad2':
+      return 1;
+    case 'Digit3':
+    case 'Numpad3':
+      return 2;
+    case 'Digit4':
+    case 'Numpad4':
+      return 3;
+    default:
+      return null;
+  }
+}
+
+function handleGlobalKeyDown(e: KeyboardEvent): void {
+  if (isFormTarget(e.target)) return;
+  if (e.code === 'Escape') {
+    if (mode === 'playing' && titleInGame) {
+      resumeFromInGameSelect();
+      return;
+    }
+    if (mode === 'playing' && !overlays.isEndOpen() && state) {
+      if (armedSpell) {
+        cancelSpellArm();
+        sfx.playUiClick();
+      } else if (radial.isOpen()) {
+        radial.close();
+        sfx.playUiClick();
+      }
+    }
+    return;
+  }
+  if (mode !== 'playing' || !state) return;
+  if (overlays.isEndOpen() || titleInGame) return;
+  if (e.repeat) return;
+
+  const slotIdx = spellSlotForKey(e.code);
+  if (slotIdx !== null) {
+    const spell = state.spellSlots[slotIdx];
+    if (spell) toggleSpell(spell);
+    return;
+  }
+
+  switch (e.code) {
+    case 'Space':
+      e.preventDefault();
+      togglePause();
+      break;
+    case 'KeyF':
+      toggleSpeed();
+      break;
+    case 'KeyN':
+      e.preventDefault();
+      handleStartWave();
+      break;
+    case 'KeyR':
+      cameraCtrl?.recenter();
+      break;
+    case 'KeyM':
+      toggleMute();
+      break;
+    default:
+      break;
+  }
+}
+
+window.addEventListener('keydown', handleGlobalKeyDown);
+
+/* ================================================================== */
+/* Main loop                                                           */
+/* ================================================================== */
+
+let lastTime = performance.now();
+let musicFrame = 0;
+
+function updateAdaptiveMusic(): void {
+  if (!state) return;
+  if (mode !== 'playing') return;
+  const finishing = state.phase === 'victory' || state.phase === 'defeat' || overlays.isEndOpen();
+  if (finishing) return;
+  musicFrame++;
+  if (musicFrame % 12 !== 0) return;
+  const inWave = state.phase === 'wave';
+  const totalWaves = waveCountForMap(state.map.id);
+  const waveFrac = inWave
+    ? (state.waveIndex + Math.min(1, state.waveTime / 42)) / totalWaves
+    : state.waveIndex / totalWaves;
+  const enemyBoost = inWave ? Math.min(0.18, state.enemies.length * 0.012) : 0;
+  const level = Math.max(0.2, Math.min(1, 0.18 + waveFrac * 0.72 + enemyBoost));
+  if (Math.abs(level - musicLevel) > 0.02 || musicLevel < 0) {
+    musicLevel = level;
+  }
+  const seraphAlive = state.enemies.some((e) => !e.dead && e.type === 'seraph');
+  sfx.setMusicIntensity(musicLevel, state.warcampStage, state.bossId !== null, seraphAlive);
+}
+
+function frame(now: number): void {
+  requestAnimationFrame(frame);
+  const rawDt = Math.min(Math.max((now - lastTime) / 1000, 0), 0.1);
+  lastTime = now;
+
+  if (mode === 'title') {
+    if (world) world.syncShowcase(rawDt);
+    cameraCtrl?.update(rawDt);
+    engine.render(rawDt);
+    return;
+  }
+
+  if (mode !== 'playing' || !world || !state) {
+    engine.render(rawDt);
+    return;
+  }
+
+  const endOpen = overlays.isEndOpen();
+  const simActive = !paused && !titleInGame && !endOpen && (state.phase === 'interwave' || state.phase === 'wave');
+
+  if (simActive) {
+    accumulator += rawDt * (speed === 2 ? 2 : 1);
+    let steps = 0;
+    while (accumulator >= FIXED_DT && steps < 16) {
+      stepSim(state, FIXED_DT);
+      accumulator -= FIXED_DT;
+      steps++;
+      if (state.phase === 'victory' || state.phase === 'defeat') {
+        accumulator = 0;
+        break;
+      }
+    }
+    if (steps >= 16) accumulator = 0;
+    const events = drainEvents(state);
+    if (events.length > 0) processEvents(events);
+  } else {
+    accumulator = 0;
+  }
+
+  // Visual sync + camera run every frame, even while paused (ambient life).
+  world.sync(state, rawDt);
+  cameraCtrl?.update(rawDt);
+  hud.update(state, uiState());
+  if (radial.isOpen()) radial.refresh(state);
+  updateArmedReticle();
+  updateAdaptiveMusic();
+
+  // Delayed Victory/Defeat modal so the final blow can breathe.
+  if (pendingEnd && !titleInGame && !overlays.isEndOpen()) {
+    pendingEnd.timer -= rawDt;
+    if (pendingEnd.timer <= 0) {
+      const { result, essence } = pendingEnd;
+      pendingEnd = null;
+      radial.close();
+      hud.setHidden(true);
+      overlays.showEnd(result, state.map, state.stats, state.gateHp, state.gateMaxHp, {
+        profile,
+        essenceEarned: essence,
+        difficultyName: state.difficulty.name,
+        difficultyAccent: state.difficulty.accent,
+      });
+    }
+  }
+
+  engine.render(rawDt);
+}
+
+/* ================================================================== */
+/* Debug / QA bridge (harmless in production, used for automated QA)   */
+/* ================================================================== */
+
+const debugApi = {
+  get state() {
+    return state;
+  },
+  get mode() {
+    return mode;
+  },
+  get world() {
+    return world;
+  },
+  get camera() {
+    return cameraCtrl;
+  },
+  get profile() {
+    return profile;
+  },
+  engine,
+  sfx,
+  startMap,
+  loadTitleWorld,
+  handleStartWave,
+  togglePause,
+  toggleSpeed,
+  toggleSpell,
+  castSpellAt,
+  build: doRadialBuild,
+  upgrade: doRadialUpgrade,
+  specialize: doRadialSpecialize,
+  sell: doRadialSell,
+  civic: doRadialCivic,
+  targeting: doRadialCycleTargeting,
+  buySkill(nodeId: string) {
+    const ok = purchaseSkill(profile, nodeId);
+    if (mode === 'title') overlays.showTitle(titleScreen, false, profile);
+    return ok;
+  },
+  grantEssence(n: number) {
+    profile.essence = Math.max(0, profile.essence + Math.round(n));
+    saveProfile(profile);
+    if (mode === 'title') overlays.showTitle(titleScreen, false, profile);
+  },
+  unlockSpell(spell: SpellId) {
+    const ok = purchaseSpellUnlock(profile, spell);
+    if (mode === 'title') overlays.showTitle(titleScreen, false, profile);
+    return ok;
+  },
+  setSpellSlot(slotIndex: number, spell: SpellId) {
+    const ok = assignSpellSlot(profile, slotIndex, spell);
+    if (mode === 'title') overlays.showTitle(titleScreen, false, profile);
+    return ok;
+  },
+  setDifficulty(id: DifficultyId, custom?: Partial<DifficultySliders>) {
+    profile.difficultyId = id;
+    if (custom) Object.assign(profile.customSliders, custom);
+    saveProfile(profile);
+    if (mode === 'title') overlays.showTitle(titleScreen, false, profile);
+  },
+  showTitleScreen(screen: TitleScreen) {
+    loadTitleWorld(screen);
+  },
+  getUi() {
+    return {
+      paused,
+      speed,
+      armedSpell,
+      titleInGame,
+      endOpen: overlays.isEndOpen(),
+      titleOpen: overlays.isTitleOpen(),
+      titleScreen,
+      radialOpen: radial.isOpen(),
+      radialMode: radial.getMode(),
+      progress: loadProgress(),
+      worldToken,
+      profile,
+    };
+  },
+  setPaused(v: boolean) {
+    paused = v;
+    accumulator = 0;
+  },
+  /** QA helper: deterministically advance the simulation while paused. */
+  advance(seconds: number) {
+    if (!state) return null;
+    paused = true;
+    accumulator = 0;
+    const steps = Math.round(seconds / FIXED_DT);
+    for (let i = 0; i < steps; i++) {
+      stepSim(state, FIXED_DT);
+      const evs = drainEvents(state);
+      if (evs.length > 0) processEvents(evs);
+      if (state.phase === 'victory' || state.phase === 'defeat') break;
+    }
+    if (radial.isOpen()) radial.refresh(state);
+    return {
+      phase: state.phase,
+      wave: state.waveIndex + 1,
+      blood: state.blood,
+      gate: state.gateHp,
+      enemies: state.enemies.length,
+    };
+  },
+  setSpeed(v: 1 | 2) {
+    speed = v;
+  },
+  openRadialAtPlot(plotId: string) {
+    if (!state) return;
+    radial.openBuild(plotId, state);
+  },
+  openTowerRadial(towerId: string) {
+    if (!state) return;
+    radial.openTower(towerId, state);
+  },
+  openVillageRadial(plotId: string) {
+    if (!state) return;
+    radial.openVillage(plotId, state);
+  },
+  closeRadial() {
+    radial.close();
+  },
+  tmpColorCrimson,
+};
+(window as unknown as { __crimson: typeof debugApi }).__crimson = debugApi;
+
+/* ================================================================== */
+/* Boot                                                                */
+/* ================================================================== */
+
+loadTitleWorld('title');
+lastTime = performance.now();
+requestAnimationFrame(frame);

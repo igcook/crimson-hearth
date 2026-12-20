@@ -1,10 +1,26 @@
+# Render Blueprint — Crimson Hearth (static site)
+# Push this repo to GitHub/GitLab, then in Render choose:
+#   New > Blueprint  (auto-detects this file)
+# or create a Static Site manually with the same settings:
+#   Build Command:     npm install --include=dev && npm run build
+#   Publish Directory: dist
 services:
   - type: web
     name: crimson-hearth
     runtime: static
-    buildCommand: npm ci && npm run build
-    staticPublishPath: dist
+    buildCommand: npm install --include=dev && npm run build
+    staticPublishPath: ./dist
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
     headers:
       - path: /assets/*
         name: Cache-Control
         value: public, max-age=31536000, immutable
+      - path: /index.html
+        name: Cache-Control
+        value: no-cache
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html

@@ -1,20 +1,21 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#090A13" />
-    <title>Crimson Hearth</title>
-    <link
-      rel="icon"
-      type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23090a13' stroke='%23ffd66b' stroke-width='2'/%3E%3Cpath d='M16 4C16 4 7 14 7 20.2a9 9 0 0 0 18 0C25 14 16 4 16 4Z' fill='%23b50c2b' stroke='%23ffd66b' stroke-width='1.8'/%3E%3Cpath d='M16 8c0 0-5.4 7-5.4 11.4a5.4 5.4 0 0 0 10.8 0C21.4 15 16 8 16 8Z' fill='%23ff1e46'/%3E%3Cpath d='M12.6 19.6a3.6 3.6 0 0 0 3.4 3.4' stroke='%23ffc4d0' stroke-width='1.8' stroke-linecap='round' fill='none'/%3E%3C/svg%3E"
-    />
+    <meta name="theme-color" content="#090910" />
+    <title>Crimson Hearth — A Gothic Tower Defense</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23090910'/%3E%3Cpath d='M16 4c3 6 8 8 8 14a8 8 0 1 1-16 0c0-6 5-8 8-14z' fill='%23ff1e42'/%3E%3Cpath d='M16 12c1.5 3 4 4 4 7a4 4 0 0 1-8 0c0-3 2.5-4 4-7z' fill='%23ffb347'/%3E%3C/svg%3E" />
   </head>
   <body>
     <div id="app">
-      <div id="canvas-container"></div>
+      <div id="canvas-container" aria-label="Crimson Hearth game view"></div>
+      <div id="vfx-overlay" aria-hidden="true"></div>
       <div id="hud-root"></div>
+      <div id="radial-root"></div>
+      <div id="overlay-root"></div>
+      <div id="editor-root"></div>
+      <div id="rotate-hint">Crimson Hearth is designed for landscape play — widen your window for the full gothic vista.</div>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>

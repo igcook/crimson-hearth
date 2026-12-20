@@ -1,290 +1,185 @@
 import * as THREE from 'three';
-import { PALETTE } from '../../data/palette';
 
-export type SurfacePattern = 0 | 1 | 2 | 3 | 4 | 5; // 0=none, 1=voronoi stone, 2=wood grain, 3=cobble road, 4=slate shingles, 5=brushed metal
+/**
+ * Stepped 3-band cel shader built on Three's MeshToonMaterial so that it keeps
+ * real directional shadow-map reception for free. We inject:
+ *  - a 5-texel gradient map (crushed shadow ~0.16 / mid ~0.58 / lit 1.0)
+ *  - a crisp Fresnel rim light tinted per material
+ *  - world-space procedural stone (Voronoi flagstones) + wood grain patterns
+ *  - an HDR white `uHitFlash` override for the 80ms damage flash
+ */
+
+export const CEL_PATTERN = {
+  none: 0,
+  stone: 1,
+  wood: 2,
+} as const;
+
+export type CelPattern = 'none' | 'stone' | 'wood';
 
 export interface CelMaterialOptions {
-  color: number;
-  emissive?: number;
-  emissiveIntensity?: number;
-  rimColor?: number;
+  color: THREE.ColorRepresentation;
+  rimColor?: THREE.ColorRepresentation;
   rimStrength?: number;
-  rimPower?: number;
-  pattern?: SurfacePattern;
+  pattern?: CelPattern;
   patternScale?: number;
-  patternStrength?: number;
   side?: THREE.Side;
-  roughness?: number;
-  metalness?: number;
-  flatShading?: boolean;
-  specularStrength?: number;
+  transparent?: boolean;
+  opacity?: number;
+  /** Optional vertex colors multiplier (rarely needed). */
+  vertexColors?: boolean;
 }
 
 export interface CelUniforms {
   uRimColor: { value: THREE.Color };
   uRimStrength: { value: number };
-  uRimPower: { value: number };
-  uShadowTint: { value: THREE.Color };
-  uPatternType: { value: number };
-  uPatternScale: { value: number };
-  uPatternStrength: { value: number };
-  uSpecStrength: { value: number };
   uHitFlash: { value: number };
+  uPattern: { value: number };
+  uPatternScale: { value: number };
 }
 
-/**
- * Studio-grade Hades-inspired 3-band Cel Shader extending MeshStandardMaterial:
- * - Preserves full Three.js directional shadow map reception & multiple point lights
- * - Crisp stepped tonal bands with rich cool-indigo shadows (never muddy black)
- * - Stylized Fresnel rim light + subtle metallic specular glint
- * - World-space procedural Voronoi flagstone, wood grain, and carved cobble road
- * - 80ms HDR white hit-flash uniform
- */
-export function createCelMaterial(opts: CelMaterialOptions): THREE.MeshStandardMaterial {
-  const mat = new THREE.MeshStandardMaterial({
+let sharedGradient: THREE.DataTexture | null = null;
+
+/** 5-texel toon ramp. Boundaries land around N·L ≈ 0.2 and 0.6. */
+export function getCelGradientTexture(): THREE.DataTexture {
+  if (sharedGradient) return sharedGradient;
+  const data = new Uint8Array([
+    41, 41, 41, 255, // crushed indigo shadow band
+    41, 41, 41, 255,
+    41, 41, 41, 255,
+    148, 148, 148, 255, // midtone band
+    255, 255, 255, 255, // lit band
+  ]);
+  const tex = new THREE.DataTexture(data, 5, 1, THREE.RGBAFormat);
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  sharedGradient = tex;
+  return tex;
+}
+
+const FRAGMENT_COMMON = /* glsl */ `
+#include <common>
+varying vec3 vWPos;
+uniform vec3 uRimColor;
+uniform float uRimStrength;
+uniform float uHitFlash;
+uniform float uPattern;
+uniform float uPatternScale;
+
+float celHash21(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+}
+float celNoise21(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(celHash21(i), celHash21(i + vec2(1.0, 0.0)), f.x),
+    mix(celHash21(i + vec2(0.0, 1.0)), celHash21(i + vec2(1.0, 1.0)), f.x),
+    f.y
+  );
+}
+vec3 celPatternTone(vec3 wpos, float kind, float scale) {
+  if (kind < 0.5) return vec3(1.0);
+  if (kind < 1.5) {
+    // World-space Voronoi flagstone cracks
+    vec2 p = wpos.xz * scale;
+    vec2 n = floor(p);
+    vec2 f = fract(p);
+    float f1 = 8.0;
+    float f2 = 8.0;
+    vec2 cid = vec2(0.0);
+    for (int j = -1; j <= 1; j++) {
+      for (int i = -1; i <= 1; i++) {
+        vec2 g = vec2(float(i), float(j));
+        vec2 o = vec2(celHash21(n + g), celHash21(n + g + vec2(17.3, 9.1)));
+        vec2 r = g + o - f;
+        float d = dot(r, r);
+        if (d < f1) { f2 = f1; f1 = d; cid = g; }
+        else if (d < f2) { f2 = d; }
+      }
+    }
+    float aa = clamp(fwidth(p.x) + fwidth(p.y), 0.0, 0.8);
+    float edge = smoothstep(0.012, 0.07 + aa * 0.16, f2 - f1);
+    float tone = 0.86 + 0.24 * celHash21(n + cid + vec2(3.1, 7.7));
+    vec3 crack = vec3(0.50, 0.52, 0.62);
+    return mix(crack, vec3(tone), edge);
+  }
+  // Wood grain: stretched streaks running vertically, with soft plank seams
+  vec2 p = vec2((wpos.x + wpos.z) * scale * 1.15, wpos.y * scale * 4.6);
+  float grain = celNoise21(p * vec2(2.2, 0.85)) * 0.62 + celNoise21(p * vec2(5.0, 1.9) + 4.1) * 0.38;
+  float seam = smoothstep(0.02, 0.085, abs(fract(wpos.y * scale * 0.72) - 0.5));
+  return vec3(0.70 + 0.42 * grain) * mix(0.70, 1.0, seam);
+}
+`;
+
+export function createCelMaterial(opts: CelMaterialOptions): THREE.MeshToonMaterial {
+  const mat = new THREE.MeshToonMaterial({
     color: opts.color,
-    emissive: opts.emissive ?? 0x000000,
-    emissiveIntensity: opts.emissiveIntensity ?? 0.0,
-    roughness: opts.roughness ?? 0.82,
-    metalness: opts.metalness ?? 0.06,
+    gradientMap: getCelGradientTexture(),
     side: opts.side ?? THREE.FrontSide,
-    flatShading: opts.flatShading ?? true,
+    transparent: opts.transparent ?? false,
+    opacity: opts.opacity ?? 1,
+    vertexColors: opts.vertexColors ?? false,
   });
 
+  const rimColor = new THREE.Color(opts.rimColor ?? '#C8D4FF');
   const uniforms: CelUniforms = {
-    uRimColor: { value: new THREE.Color(opts.rimColor ?? PALETTE.moonLight) },
-    uRimStrength: { value: opts.rimStrength ?? 0.28 },
-    uRimPower: { value: opts.rimPower ?? 2.6 },
-    uShadowTint: { value: new THREE.Color(PALETTE.shadowTint) },
-    uPatternType: { value: opts.pattern ?? 0 },
-    uPatternScale: { value: opts.patternScale ?? 0.55 },
-    uPatternStrength: { value: opts.patternStrength ?? 0.28 },
-    uSpecStrength: { value: opts.specularStrength ?? (opts.metalness ? opts.metalness * 0.45 : 0.06) },
-    uHitFlash: { value: 0.0 },
+    uRimColor: { value: rimColor },
+    uRimStrength: { value: opts.rimStrength ?? 0.22 },
+    uHitFlash: { value: 0 },
+    uPattern: { value: CEL_PATTERN[opts.pattern ?? 'none'] },
+    uPatternScale: { value: opts.patternScale ?? 0.85 },
   };
 
   mat.userData.celUniforms = uniforms;
-  mat.customProgramCacheKey = () =>
-    `cel_v3_p${opts.pattern ?? 0}_f${opts.flatShading === false ? 0 : 1}`;
+  mat.userData.isCelMaterial = true;
 
   mat.onBeforeCompile = (shader) => {
-    Object.assign(shader.uniforms, uniforms);
+    shader.uniforms.uRimColor = uniforms.uRimColor;
+    shader.uniforms.uRimStrength = uniforms.uRimStrength;
+    shader.uniforms.uHitFlash = uniforms.uHitFlash;
+    shader.uniforms.uPattern = uniforms.uPattern;
+    shader.uniforms.uPatternScale = uniforms.uPatternScale;
 
     shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWPos;')
       .replace(
-        '#include <common>',
-        `#include <common>
-        varying vec3 vCelWorldPos;`
-      )
-      .replace(
-        '#include <worldpos_vertex>',
-        `#include <worldpos_vertex>
-        vCelWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        vWPos = (modelMatrix * vec4(position, 1.0)).xyz;`,
       );
 
     shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', FRAGMENT_COMMON)
       .replace(
-        '#include <common>',
-        `#include <common>
-        varying vec3 vCelWorldPos;
-        uniform vec3 uRimColor;
-        uniform float uRimStrength;
-        uniform float uRimPower;
-        uniform vec3 uShadowTint;
-        uniform float uPatternType;
-        uniform float uPatternScale;
-        uniform float uPatternStrength;
-        uniform float uSpecStrength;
-        uniform float uHitFlash;
-
-        float celHash(vec2 p) {
-          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
-        }
-
-        vec2 celHash2(vec2 p) {
-          return fract(sin(vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)))) * 43758.5453);
-        }
-
-        float celNoise(vec2 p) {
-          vec2 i = floor(p);
-          vec2 f = fract(p);
-          vec2 u = f * f * (3.0 - 2.0 * f);
-          return mix(
-            mix(celHash(i + vec2(0.0, 0.0)), celHash(i + vec2(1.0, 0.0)), u.x),
-            mix(celHash(i + vec2(0.0, 1.0)), celHash(i + vec2(1.0, 1.0)), u.x),
-            u.y
-          );
-        }
-
-        // Organic Voronoi flagstone cracks with per-cell tint & moss patches
-        vec2 celVoronoiStone(vec2 wp) {
-          vec2 uv = wp * uPatternScale;
-          vec2 n = floor(uv);
-          vec2 f = fract(uv);
-          float md1 = 8.0;
-          float md2 = 8.0;
-          float cellId = 0.0;
-          for (int j = -1; j <= 1; j++) {
-            for (int i = -1; i <= 1; i++) {
-              vec2 g = vec2(float(i), float(j));
-              vec2 o = celHash2(n + g) * 0.72 + 0.14;
-              vec2 r = g + o - f;
-              float d = dot(r, r);
-              if (d < md1) {
-                md2 = md1;
-                md1 = d;
-                cellId = celHash(n + g);
-              } else if (d < md2) {
-                md2 = d;
-              }
-            }
-          }
-          float edge = sqrt(md2) - sqrt(md1);
-          float crack = smoothstep(0.015, 0.075, edge);
-          float shade = (cellId - 0.5) * 0.36 + (celNoise(uv * 2.8) - 0.5) * 0.16;
-          return vec2(mix(-0.46, shade, crack), 1.0 - crack);
-        }
-
-        float celCobblePattern(vec2 wp) {
-          vec2 uv = wp * uPatternScale;
-          vec2 gv = floor(uv);
-          float rowOffset = mod(gv.y, 2.0) * 0.5;
-          vec2 cell = fract(vec2(uv.x + rowOffset, uv.y));
-          float edge = min(min(cell.x, 1.0 - cell.x), min(cell.y, 1.0 - cell.y));
-          float bevel = smoothstep(0.04, 0.13, edge);
-          float id = celHash(vec2(floor(uv.x + rowOffset), gv.y));
-          float grain = (celNoise(uv * 4.2) - 0.5) * 0.15;
-          return mix(-0.42, (id - 0.5) * 0.32 + grain, bevel);
-        }
-
-        float celWoodPattern(vec3 wp) {
-          vec2 uv = vec2(wp.x + wp.z * 0.65, wp.y * 0.4) * uPatternScale * 2.2;
-          float n = celNoise(vec2(uv.x * 4.5, uv.y * 0.9));
-          float streak = sin(uv.x * 16.0 + n * 5.5) * 0.5 + 0.5;
-          return (streak - 0.5) * 0.55;
-        }
-
-        // Overlapping gothic diamond/fish-scale slate roof shingles
-        float celShinglePattern(vec3 wp) {
-          vec2 uv = vec2(wp.x + wp.z * 0.72, wp.y * 1.45) * uPatternScale * 1.65;
-          vec2 row = floor(uv);
-          float stagger = mod(row.y, 2.0) * 0.5;
-          vec2 cell = fract(vec2(uv.x + stagger, uv.y));
-          float tip = abs(cell.x - 0.5) * 2.0 + cell.y * 0.85;
-          float overlap = smoothstep(0.92, 1.06, tip);
-          float id = celHash(vec2(floor(uv.x + stagger), row.y));
-          float rowShade = smoothstep(0.0, 0.25, cell.y) * 0.35 - 0.18;
-          return (id - 0.5) * 0.34 + rowShade - overlap * 0.46;
-        }
-
-        // Brushed/hammered dark metal sheen breakup
-        float celMetalPattern(vec3 wp) {
-          vec2 uv = vec2(wp.x * 0.9 + wp.z * 0.9, wp.y * 1.3) * uPatternScale * 2.8;
-          float streak = celNoise(vec2(uv.x * 0.8, uv.y * 8.5));
-          float dings = celNoise(uv * 3.8);
-          return ((streak - 0.5) * 0.42 + (dings - 0.5) * 0.28);
-        }`
-      )
-      .replace(
-        '#include <color_fragment>',
-        `#include <color_fragment>
-        if (uPatternType > 0.5 && uPatternType < 1.5) {
-          vec2 st = celVoronoiStone(vCelWorldPos.xz);
-          diffuseColor.rgb *= (1.0 + st.x * uPatternStrength);
-          // Subtle mossy tint inside stone crevices
-          float mossNoise = smoothstep(0.56, 0.85, celNoise(vCelWorldPos.xz * 0.22 + vec2(3.1, 7.4)));
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.14, 0.27, 0.20), mossNoise * (0.28 + st.y * 0.35));
-        } else if (uPatternType > 1.5 && uPatternType < 2.5) {
-          float wp = celWoodPattern(vCelWorldPos);
-          diffuseColor.rgb *= (1.0 + wp * uPatternStrength);
-        } else if (uPatternType > 2.5 && uPatternType < 3.5) {
-          float cp = celCobblePattern(vCelWorldPos.xz);
-          float tempShift = (celNoise(vCelWorldPos.xz * 0.65) - 0.5) * 0.10;
-          diffuseColor.rgb *= (1.0 + cp * uPatternStrength);
-          diffuseColor.rgb += vec3(tempShift, tempShift * 0.2, -tempShift * 0.8);
-        } else if (uPatternType > 3.5 && uPatternType < 4.5) {
-          float sp = celShinglePattern(vCelWorldPos);
-          diffuseColor.rgb *= (1.0 + sp * uPatternStrength);
-        } else if (uPatternType > 4.5) {
-          float mp = celMetalPattern(vCelWorldPos);
-          diffuseColor.rgb *= (1.0 + mp * uPatternStrength);
-        }`
-      )
-      .replace(
-        '#include <opaque_fragment>',
-        `{
-          vec3 litColor = outgoingLight;
-          float lum = dot(litColor, vec3(0.299, 0.587, 0.114));
-          vec3 baseCol = max(diffuseColor.rgb, vec3(0.005));
-          float ratio = lum / max(dot(baseCol, vec3(0.299, 0.587, 0.114)), 0.04);
-
-          // 4-step Hades-style tonal bands for deeper architectural & unit dimensionality
-          float band;
-          if (ratio > 0.72) {
-            band = 1.30;
-          } else if (ratio > 0.44) {
-            band = 0.92;
-          } else if (ratio > 0.20) {
-            band = 0.66;
-          } else {
-            band = 0.39;
-          }
-
-          vec3 celLit = baseCol * band;
-          if (band < 0.46) {
-            celLit = mix(uShadowTint * 1.22, celLit, 0.66);
-          }
-
-          // Preserve dynamic warm point light pools (lanterns, campfire, forge, spells!)
-          float warmBoost = max(0.0, litColor.r - litColor.b);
-          float extraGlow = max(0.0, ratio - 1.05);
-          outgoingLight = mix(celLit, litColor, 0.48 + clamp(warmBoost * 0.28, 0.0, 0.28))
-                        + totalEmissiveRadiance * 0.62
-                        + baseCol * extraGlow * 0.30;
-
-          vec3 viewDir = normalize(vViewPosition);
-          vec3 nNorm = normalize(normal);
-
-          // Vertical ground contact AO + subtle warm bounce on downward normals
-          float groundAo = mix(0.76, 1.0, smoothstep(0.02, 1.15, vCelWorldPos.y));
-          float aoWeight = 1.0 - abs(nNorm.y) * 0.65;
-          outgoingLight *= mix(1.0, groundAo, clamp(aoWeight, 0.0, 1.0));
-          outgoingLight += vec3(0.07, 0.035, 0.055) * max(0.0, -nNorm.y);
-
-          // Stylized Fresnel rim light + subtle metallic specular snap
-          float ndv = clamp(dot(nNorm, viewDir), 0.0, 1.0);
-          float rim = pow(1.0 - ndv, uRimPower);
-          outgoingLight += uRimColor * rim * uRimStrength;
-
-          // Crisp anime/Hades specular highlight glint
-          float spec = smoothstep(0.76, 0.84, max(0.0, dot(reflect(-vec3(0.45, 0.78, 0.42), nNorm), viewDir)));
-          outgoingLight += uRimColor * spec * uSpecStrength;
-
-          // Damage hit-flash override (HDR white)
-          if (uHitFlash > 0.01) {
-            outgoingLight = mix(outgoingLight, vec3(3.5, 3.35, 3.2), clamp(uHitFlash, 0.0, 1.0));
-          }
-        }
-        #include <opaque_fragment>`
+        'vec3 outgoingLight = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse + totalEmissiveRadiance;',
+        `vec3 outgoingLight = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse + totalEmissiveRadiance;
+        // Classic (non-physical) lighting intensities compensated for the 1/PI Lambert factor
+        // so the 3-band ramp reads with punchy lit / mid / crushed-shadow contrast.
+        outgoingLight *= 4.3;
+        // World-space procedural surface pattern
+        outgoingLight *= celPatternTone(vWPos, uPattern, uPatternScale);
+        // Crisp Fresnel rim light (view-space normal vs. view direction)
+        float celRim = pow(1.0 - clamp(dot(normalize(normal), normalize(vViewPosition)), 0.0, 1.0), 3.0);
+        outgoingLight += uRimColor * (celRim * uRimStrength);
+        // 80ms HDR white hit flash
+        outgoingLight = mix(outgoingLight, vec3(${HDR_HIT_FLASH()}), clamp(uHitFlash, 0.0, 1.0));`,
       );
   };
 
+  // Every material shares the same compiled program, uniforms stay per-material.
+  mat.customProgramCacheKey = () => 'crimson-hearth-cel-v1';
   return mat;
 }
 
-export function setMaterialHitFlash(mat: THREE.Material, flash: number): void {
-  const u = (mat as THREE.MeshStandardMaterial).userData?.celUniforms as CelUniforms | undefined;
-  if (u) {
-    u.uHitFlash.value = flash;
-  }
+function HDR_HIT_FLASH(): string {
+  return '3.5';
 }
 
-export function createEmissiveMaterial(color: number, intensity: number, doubleSided = false): THREE.MeshBasicMaterial {
-  const mat = new THREE.MeshBasicMaterial({
-    color: new THREE.Color(color).multiplyScalar(intensity),
-    toneMapped: false,
-    side: doubleSided ? THREE.DoubleSide : THREE.FrontSide,
-  });
-  mat.userData.isEmissiveVfx = true;
-  return mat;
+/** Read the shared per-material uniforms for an object created with createCelMaterial. */
+export function getCelUniforms(mat: THREE.Material): CelUniforms | null {
+  return (mat.userData?.celUniforms as CelUniforms | undefined) ?? null;
 }

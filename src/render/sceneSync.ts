@@ -1,798 +1,891 @@
 import * as THREE from 'three';
 import { PALETTE } from '../data/palette';
+import { ENEMIES, ENEMY_VARIANTS, waveCountForMap } from '../data/balance';
 import type {
-  EnemyEntity,
+  BuildingType,
+  EnemyState,
+  EnemyType,
   GameState,
   MapDefinition,
-  ProjectileEntity,
-  TowerEntity,
-  WarcampStage,
+  TowerBranch,
+  TowerState,
+  TowerType,
 } from '../types';
-import type { BuiltMapScene } from './mapRenderer';
-import type { MeshFactory } from './meshFactory';
-import { setMaterialHitFlash } from './shaders/celMaterial';
-import type { VFXManager } from './vfxManager';
+import { addLightingRig, type Engine, type LightingRig } from './engine';
+import {
+  MeshKit,
+  buildCivicBuilding,
+  buildCivicFoundation,
+  buildEnemy,
+  buildTower,
+  type CivicView,
+  type EnemyView,
+  type TowerView,
+} from './meshFactory';
+import { buildStaticMap, type StaticMapView } from './mapRenderer';
+import { VFXManager, type AmbientEmitter, type AmbientKind } from './vfxManager';
+import { getMapLanes, sampleLane, type LaneSample } from '../sim/pathing';
 
-interface EnemyVisual {
-  group: THREE.Group;
-  body: THREE.Group;
-  flashMaterials: THREE.Material[];
-  parts: Record<string, THREE.Object3D>;
-  auraMat?: THREE.ShaderMaterial;
-  hpBarBg: THREE.Mesh;
-  hpBarFill: THREE.Mesh;
-  hpBarTrim?: THREE.Mesh;
-  hpFillWidth: number;
-  stunRing: THREE.Mesh;
-  shredRing: THREE.Mesh;
-  silenceRing: THREE.Mesh;
-  sparkTimer: number;
+/* ------------------------------------------------------------------ */
+/* Internal view records                                               */
+/* ------------------------------------------------------------------ */
+
+interface TowerRecord {
+  key: string;
+  view: TowerView;
+  lastShots: number;
 }
 
-interface TowerVisual {
+interface CivicRecord {
   key: string;
   group: THREE.Group;
-  parts: Record<string, THREE.Object3D>;
-  fallbackSuppressed: THREE.Mesh;
+  view: CivicView | null;
+  pop: number;
 }
 
-interface MapSceneExtras {
-  fogMaterials?: THREE.ShaderMaterial[];
-  emberPoints?: THREE.Points;
-  emberBasePos?: Float32Array;
+interface StagedFigure {
+  view: EnemyView;
+  phase: number;
 }
 
-export class SceneSync {
-  private scene: THREE.Scene;
-  private factory: MeshFactory;
-  private vfx: VFXManager;
-  private root = new THREE.Group();
+interface DemoActor {
+  view: EnemyView;
+  laneIndex: number;
+  dist: number;
+  speed: number;
+  phase: number;
+  type: EnemyType;
+}
 
-  private enemyVisuals = new Map<number, EnemyVisual>();
-  private towerVisuals = new Map<number, TowerVisual>();
-  private projVisuals = new Map<number, THREE.Object3D>();
-  private stagingGroup = new THREE.Group();
-  private lastStagingKey = '';
-  private villageLevels = new Map<string, number>();
-  private lastWarcampStage: WarcampStage = 1;
-  private chimneyTimer = 0;
-  private chimneyCursor = 0;
+/** Lightweight stand-in for a TowerState, fed to `vfx.syncBeams` on the title diorama. */
+interface DemoBeamTower {
+  id: string;
+  type: TowerType;
+  level: 1 | 2 | 3;
+  branch: TowerBranch | null;
+  x: number;
+  z: number;
+  beamActive: boolean;
+  beamHeat: number;
+  beamTargetIds: number[];
+  aimX: number;
+  aimZ: number;
+  aimActive: boolean;
+}
 
-  // Shared health bar geos/mats
-  private hpBgGeo = new THREE.PlaneGeometry(0.76, 0.11);
-  private hpFillGeo = new THREE.PlaneGeometry(0.72, 0.07);
-  private bossHpBgGeo = new THREE.PlaneGeometry(1.75, 0.22);
-  private bossHpTrimGeo = new THREE.PlaneGeometry(1.83, 0.28);
-  private bossHpFillGeo = new THREE.PlaneGeometry(1.66, 0.14);
-  private hpBgMat = new THREE.MeshBasicMaterial({ color: 0x0a0a12, side: THREE.DoubleSide });
-  private hpFillMat = new THREE.MeshBasicMaterial({
-    color: 0xff2b4a,
-    side: THREE.DoubleSide,
-    toneMapped: false,
-  });
-  private bossHpTrimMat = new THREE.MeshBasicMaterial({
-    color: PALETTE.covenGold,
-    side: THREE.DoubleSide,
-  });
-  private bossHpFillMat = new THREE.MeshBasicMaterial({
-    color: new THREE.Color(PALETTE.crimsonBright).multiplyScalar(1.35),
-    side: THREE.DoubleSide,
-    toneMapped: false,
-  });
+interface DemoEnemy {
+  id: number;
+  x: number;
+  z: number;
+  dead: boolean;
+}
 
-  // Status indicator geos/mats
-  private statusRingGeo = new THREE.RingGeometry(0.32, 0.42, 20);
-  private shredRingGeo = new THREE.RingGeometry(0.46, 0.56, 8);
-  private suppressRingGeo = new THREE.RingGeometry(0.68, 0.84, 6);
-  private stunRingMat = new THREE.MeshBasicMaterial({
-    color: new THREE.Color(PALETTE.covenGold).multiplyScalar(2.4),
-    side: THREE.DoubleSide,
-    transparent: true,
-    opacity: 0.92,
-    depthWrite: false,
-    toneMapped: false,
-  });
-  private shredRingMat = new THREE.MeshBasicMaterial({
-    color: new THREE.Color(PALETTE.crimsonBright).multiplyScalar(2.0),
-    side: THREE.DoubleSide,
-    transparent: true,
-    opacity: 0.85,
-    depthWrite: false,
-    toneMapped: false,
-  });
-  private silenceRingMat = new THREE.MeshBasicMaterial({
-    color: new THREE.Color(PALETTE.clottingViolet).multiplyScalar(2.1),
-    side: THREE.DoubleSide,
-    transparent: true,
-    opacity: 0.82,
-    depthWrite: false,
-    toneMapped: false,
-  });
-  private suppressMat = new THREE.MeshBasicMaterial({
-    color: new THREE.Color(PALETTE.silverBolt).multiplyScalar(2.6),
-    side: THREE.DoubleSide,
-    transparent: true,
-    opacity: 0.9,
-    depthWrite: false,
-    toneMapped: false,
-  });
+interface DemoTowerRecord {
+  view: TowerView;
+  x: number;
+  z: number;
+  type: TowerType;
+  beam: DemoBeamTower | null;
+}
 
-  // Shared projectile geos & local fallback HDR mats
-  private boltGeo = new THREE.OctahedronGeometry(0.14, 0);
-  private lanceGeo = new THREE.ConeGeometry(0.11, 1.35, 5);
-  private silverBoltGeo = new THREE.ConeGeometry(0.08, 0.92, 5);
-  private globGeo = new THREE.SphereGeometry(0.24, 8, 6);
-  private skullFallbackGeo = new THREE.OctahedronGeometry(0.24, 1);
-  private silverBoltMat = new THREE.MeshBasicMaterial({
-    color: new THREE.Color(PALETTE.silverBolt).multiplyScalar(2.8),
-    toneMapped: false,
-  });
-  private soulSkullMat = new THREE.MeshBasicMaterial({
-    color: new THREE.Color(PALETTE.soulTeal).multiplyScalar(2.5),
-    toneMapped: false,
-  });
+const CIVIC_SHOWCASE_LEVELS: (1 | 2)[] = [2, 1, 2];
 
-  constructor(scene: THREE.Scene, factory: MeshFactory, vfx: VFXManager) {
-    this.scene = scene;
-    this.factory = factory;
-    this.vfx = vfx;
-    this.scene.add(this.root);
-    this.root.add(this.stagingGroup);
-    this.lanceGeo.rotateX(Math.PI / 2);
-    this.silverBoltGeo.rotateX(Math.PI / 2);
-    this.statusRingGeo.rotateX(-Math.PI / 2);
-    this.shredRingGeo.rotateX(-Math.PI / 2);
-    this.suppressRingGeo.rotateX(-Math.PI / 2);
-  }
+/** Prop / warcamp emitter kind strings → VFXManager AmbientKinds. Unknown kinds are skipped. */
+const AMBIENT_KIND_MAP: Record<string, AmbientKind> = {
+  lantern: 'lantern',
+  crystal: 'crystal',
+  holy: 'holy',
+  embers: 'embers',
+  brazier: 'brazier',
+  torch: 'torch',
+  campfire: 'campfire',
+  forge: 'forge',
+  chimney: 'chimney',
+  mistVent: 'mistVent',
+  fire: 'campfire',
+};
 
-  public sync(
-    state: GameState,
-    map: MapDefinition,
-    mapScene: BuiltMapScene,
-    camera: THREE.Camera,
-    time: number,
-    dt: number
-  ): void {
-    this.factory.updateShaders(time);
-    for (const wm of mapScene.waterMaterials) {
-      wm.uniforms.uTime.value = time;
-    }
+function toAmbientKind(raw: string): AmbientKind | null {
+  return Object.prototype.hasOwnProperty.call(AMBIENT_KIND_MAP, raw) ? AMBIENT_KIND_MAP[raw] : null;
+}
 
-    // Optional ground fog shader uniform animation
-    const extras = mapScene as BuiltMapScene & MapSceneExtras;
-    if (extras.fogMaterials) {
-      for (const fm of extras.fogMaterials) {
-        if (fm.uniforms?.uTime) fm.uniforms.uTime.value = time;
-      }
-    }
+/** Showcase diorama garrison: one of each tower family, spread across the map's plots by fraction. */
+const SHOWCASE_TOWERS: { type: TowerType; level: 1 | 2 | 3; branch: TowerBranch | null; frac: number; required: boolean }[] = [
+  { type: 'spire', level: 3, branch: 'A', frac: 0.08, required: true },
+  { type: 'cauldron', level: 3, branch: 'A', frac: 0.2, required: true },
+  { type: 'obelisk', level: 3, branch: 'B', frac: 0.33, required: true },
+  { type: 'beam', level: 3, branch: 'A', frac: 0.46, required: true }, // Eclipse Ray (piercing solar lance)
+  { type: 'tesla', level: 3, branch: 'A', frac: 0.59, required: true }, // Tempest Coil
+  { type: 'ballista', level: 3, branch: 'B', frac: 0.72, required: true }, // Repeater Ballista
+  { type: 'furnace', level: 3, branch: 'A', frac: 0.85, required: true }, // Infernal Furnace
+  { type: 'beam', level: 3, branch: 'B', frac: 0.97, required: false }, // Prism of Ruin (only when an extra plot exists)
+];
 
-    // Optional warcamp drifting ash/ember points
-    if (extras.emberPoints && extras.emberBasePos) {
-      const embAttr = extras.emberPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
-      const eb = extras.emberBasePos;
-      const ec = embAttr.count;
-      for (let i = 0; i < ec; i++) {
-        const idx = i * 3;
-        const ph = i * 1.41;
-        const cycle = (time * (0.45 + (i % 5) * 0.12) + ph) % 4.5;
-        embAttr.setXYZ(
-          i,
-          eb[idx] + Math.sin(time * 1.1 + ph) * 0.85,
-          eb[idx + 1] + cycle * 1.15,
-          eb[idx + 2] + Math.cos(time * 0.95 + ph * 0.8) * 0.85
-        );
-      }
-      embAttr.needsUpdate = true;
-    }
+const SHOWCASE_PARADE: { type: EnemyType; frac: number }[] = [
+  { type: 'witch_hunter', frac: 0.12 },
+  { type: 'torchbearer', frac: 0.18 },
+  { type: 'knight', frac: 0.25 },
+  { type: 'militia', frac: 0.31 },
+  { type: 'crossbowman', frac: 0.38 },
+  { type: 'cleric', frac: 0.45 },
+  { type: 'paladin', frac: 0.52 },
+  { type: 'torchbearer', frac: 0.59 },
+  { type: 'militia', frac: 0.65 },
+  { type: 'zealot', frac: 0.72 },
+  { type: 'inquisitor', frac: 0.82 },
+];
 
-    // 1. Warcamp Stage Visibility & Campfire Flicker
-    if (state.warcampStage !== this.lastWarcampStage) {
-      this.lastWarcampStage = state.warcampStage;
-      mapScene.warcampRefs.stage2.visible = state.warcampStage >= 2;
-      mapScene.warcampRefs.stage3.visible = state.warcampStage >= 3;
-      this.vfx.spawnBurst(map.warcampAnchor.x, 1.6, map.warcampAnchor.z, 26, 'smoke', 5.2);
-      this.vfx.spawnRing(map.warcampAnchor.x, map.warcampAnchor.z, 5.5, PALETTE.torchFlame, 0.75);
-      this.vfx.flashLight(map.warcampAnchor.x, 2.5, map.warcampAnchor.z, PALETTE.torchFlame, 38, 18, 0.55);
-    } else {
-      mapScene.warcampRefs.stage2.visible = state.warcampStage >= 2;
-      mapScene.warcampRefs.stage3.visible = state.warcampStage >= 3;
-    }
-    for (const fl of mapScene.warcampRefs.fireFlames) {
-      fl.rotation.y += dt * 3.5;
-      fl.scale.y = 1.45 + Math.sin(time * 13 + fl.position.x) * 0.25;
-    }
+const PARADE_SPEEDS: Record<EnemyType, number> = {
+  militia: 1.35,
+  torchbearer: 1.95,
+  knight: 0.9,
+  witch_hunter: 1.15,
+  crossbowman: 1.25,
+  cleric: 1.05,
+  paladin: 0.85,
+  battering_ram: 0.55,
+  zealot: 1.65,
+  inquisitor: 0.7,
+  crusader: 0.78,
+  seraph: 0.62,
+};
 
-    // 2. Cozy Village Gate Lanterns & Damage Feedback
-    const hpRatio = state.gateHp / Math.max(1, state.maxGateHp);
-    mapScene.gateRefs.lanternMeshes.forEach((lm, idx) => {
-      const flicker =
-        hpRatio < 0.6 && idx === 0
-          ? 0.6 + 0.4 * Math.sin(time * 28) * Math.sin(time * 17)
-          : 0.92 + 0.08 * Math.sin(time * 4.5 + idx);
-      lm.scale.setScalar(0.95 + flicker * 0.08);
-      if (mapScene.gateRefs.lanternLights[idx]) {
-        mapScene.gateRefs.lanternLights[idx].intensity = 14 * flicker;
-      }
+/**
+ * Owns one live Three.js world (scene, lights, mesh kit, VFX pools and all
+ * per-entity views). Simulation state is passed in every frame; nothing in
+ * the sim knows about Three.js. Disposing a WorldView releases every GPU
+ * geometry/material and DOM popup it created.
+ */
+export class WorldView {
+  readonly scene: THREE.Scene;
+  readonly map: MapDefinition;
+  readonly kit: MeshKit;
+  readonly vfx: VFXManager;
+  readonly staticMap: StaticMapView;
+
+  private lights: LightingRig;
+  private time = 0;
+  private displayedStage = 0;
+
+  private towerRecords = new Map<string, TowerRecord>();
+  private civicRecords = new Map<string, CivicRecord>();
+  private enemyViews = new Map<number, EnemyView>();
+
+  private stagedRoot = new THREE.Group();
+  private stagedSignature = '';
+  private stagedFigures: StagedFigure[] = [];
+  private prevPhase: GameState['phase'] | '' = '';
+
+  /** Static world-space prop emitter specs resolved once at construction (camp-area ones are stage-filtered per frame). */
+  private propEmitters: AmbientEmitter[] = [];
+  private campEmitters: { kind: AmbientKind; tier: number; pos: THREE.Vector3; key: string }[] = [];
+  private cottageEmitterSpecs: { pos: THREE.Vector3; key: string }[] = [];
+
+  /** Smoothed Blood Moon overlay alpha. */
+  private moonAlpha = 0;
+  /** Smoothed Umbral Veil overlay alpha (indigo/silver crescent vignette). */
+  private veilAlpha = 0;
+
+  /** Showcase-only state (title screen diorama). */
+  private showcase = false;
+  private demoActors: DemoActor[] = [];
+  private demoTowerRecords: DemoTowerRecord[] = [];
+  private demoCivics: CivicRecord[] = [];
+  private demoBeamTowers: DemoBeamTower[] = [];
+  private demoBeamEnemies: DemoEnemy[] = [];
+  private demoEclipseBeam: DemoBeamTower | null = null;
+  private demoPrismBeam: DemoBeamTower | null = null;
+  private demoTesla: { x: number; z: number; topY: number } | null = null;
+  private showcaseCastle: { interval: number; acc: number } | null = null;
+  private showcaseTesla: { interval: number; acc: number; pulse: number } | null = null;
+  private showcaseZapPoints: { x: number; y: number; z: number }[] = [
+    { x: 0, y: 0, z: 0 },
+    { x: 0, y: 0, z: 0 },
+    { x: 0, y: 0, z: 0 },
+    { x: 0, y: 0, z: 0 },
+  ];
+
+  /** Base authoring scale of each enemy's shield bubble (for pulsing without drift). */
+  private shieldBase = new WeakMap<THREE.Mesh, number>();
+
+  private tmpVec = new THREE.Vector3();
+  private sampleA: LaneSample = { x: 0, z: 0, dirX: 0, dirZ: 1 };
+  private sampleB: LaneSample = { x: 0, z: 0, dirX: 0, dirZ: 1 };
+
+  constructor(engine: Engine, map: MapDefinition, overlayEl: HTMLElement, opts: { showcase?: boolean } = {}) {
+    this.map = map;
+    this.showcase = opts.showcase === true;
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(PALETTE.void);
+    this.scene.name = `world_${map.id}${this.showcase ? '_showcase' : ''}`;
+
+    this.lights = addLightingRig(this.scene, map.bounds);
+    this.kit = new MeshKit();
+    this.staticMap = buildStaticMap(this.kit, map, this.scene);
+    this.vfx = new VFXManager(engine, this.scene, overlayEl);
+
+    // World-space warcamp emitter positions (camp is static).
+    this.staticMap.warcamp.group.updateMatrixWorld(true);
+    this.staticMap.warcamp.emitters.forEach((em, i) => {
+      const kind = toAmbientKind(String(em.kind));
+      if (!kind) return;
+      const world = em.local.clone().applyMatrix4(this.staticMap.warcamp.group.matrixWorld);
+      this.campEmitters.push({ kind, tier: em.tier, pos: world, key: `camp_${String(em.kind)}_${i}` });
     });
-    const tilt = hpRatio < 0.25 ? 0.14 : 0;
-    mapScene.gateRefs.leftDoor.rotation.x = tilt;
-    mapScene.gateRefs.rightDoor.rotation.x = tilt;
-
-    // 3. Village Civic Buildings
-    for (const vb of state.villageBuildings) {
-      if (this.villageLevels.get(vb.plotId) !== vb.level) {
-        this.villageLevels.set(vb.plotId, vb.level);
-        const container = mapScene.villageContainers.get(vb.plotId);
-        if (container) {
-          while (container.children.length > 0) container.remove(container.children[0]);
-          container.add(this.factory.createVillageBuilding(vb.type, vb.level));
-        }
-      }
-      // Swinging belfry bell
-      if (vb.type === 'belfry' && vb.level > 0) {
-        const container = mapScene.villageContainers.get(vb.plotId);
-        const bell = container?.getObjectByName('belfryBell');
-        if (bell) bell.rotation.z = Math.sin(time * 2.2) * 0.28;
-      }
+    this.staticMap.cottageSmokes.forEach((pos, i) => {
+      this.cottageEmitterSpecs.push({ pos: pos.clone(), key: `chimney_${i}` });
+    });
+    // Static prop emitters (braziers, lanterns, crystals, shrines, ...) are resolved once.
+    const propEmitters = this.staticMap.propEmitters ?? [];
+    for (let i = 0; i < propEmitters.length; i++) {
+      const em = propEmitters[i];
+      const kind = toAmbientKind(String(em.kind));
+      if (!kind) continue;
+      this.propEmitters.push({ key: `prop_${kind}_${i}`, kind, x: em.pos.x, y: em.pos.y, z: em.pos.z });
     }
 
-    // 4. Sync Towers
-    this.syncTowers(state.towers, mapScene, time, dt);
+    // Ambient weather field follows the map's biome (works on the title diorama too).
+    this.vfx.setWeather(map.weather ?? 'fireflies');
+    this.vfx.setBloodMoon(0);
+    this.vfx.setVeil(0);
 
-    // 4b. Persistent multi-layer GLSL Vein Prism lock-on laser beams
-    this.vfx.syncPrismBeams(state.towers, camera, time, dt);
+    // Staging root sits just outside the warcamp gate, aligned to its exit.
+    this.stagedRoot.position.set(map.stagingAnchor.x, 0, map.stagingAnchor.z);
+    this.stagedRoot.rotation.y = map.stagingAnchor.rotationY;
+    this.scene.add(this.stagedRoot);
 
-    // 5. Sync Enemies
-    this.syncEnemies(state.enemies, camera, time, dt);
-
-    // 6. Sync Projectiles
-    this.syncProjectiles(state.projectiles, time);
-
-    // 7. Sync Ground Zones
-    this.vfx.syncGroundZones(state.groundZones, time, dt);
-
-    // 7b. Animate ambient valley fireflies drifting over the landscape
-    const flyAttr = mapScene.fireflyPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
-    const base = mapScene.fireflyBasePos;
-    const count = flyAttr.count;
-    for (let i = 0; i < count; i++) {
-      const idx = i * 3;
-      const ph = i * 1.13;
-      flyAttr.setXYZ(
-        i,
-        base[idx] + Math.sin(time * 0.65 + ph) * 1.15,
-        base[idx + 1] + Math.sin(time * 1.2 + ph * 0.7) * 0.55,
-        base[idx + 2] + Math.cos(time * 0.58 + ph * 1.1) * 1.15
-      );
-    }
-    flyAttr.needsUpdate = true;
-
-    // 7c. Animate flickering local firelight pools & billboarded radial lantern halos
-    if (mapScene.flickerLights) {
-      for (const fl of mapScene.flickerLights) {
-        const breath = 0.9 + Math.sin(time * 5.2 + fl.phase) * 0.08 + Math.sin(time * 13.7 + fl.phase) * 0.03;
-        fl.light.intensity = fl.baseIntensity * breath;
-      }
-    }
-    if (mapScene.lanternGlows) {
-      for (const halo of mapScene.lanternGlows) {
-        halo.quaternion.copy(camera.quaternion);
-        const bs = (halo.userData.baseScale as number) || 1;
-        const ph = (halo.userData.phase as number) || 0;
-        halo.scale.setScalar(bs * (0.94 + Math.sin(time * 4.8 + ph) * 0.08));
-      }
-    }
-    // 7d. Gentle village chimney smoke wisps (round-robin across cottages)
-    if (mapScene.chimneySources && mapScene.chimneySources.length > 0) {
-      this.chimneyTimer += dt;
-      if (this.chimneyTimer >= 0.72) {
-        this.chimneyTimer = 0;
-        const src = mapScene.chimneySources[this.chimneyCursor % mapScene.chimneySources.length];
-        this.chimneyCursor++;
-        this.vfx.spawnBurst(src.x, src.y, src.z, 1, 'smoke', 0.45);
-      }
-    }
-
-    // 8. Sync Pre-Wave Diegetic Staging Units outside warcamp
-    this.syncStaging(state, map, time);
+    if (this.showcase) this.initShowcase();
   }
 
-  private syncTowers(towers: TowerEntity[], mapScene: BuiltMapScene, time: number, dt: number): void {
-    const activeIds = new Set<number>();
-    const occupiedPlots = new Set<string>();
-
-    for (const t of towers) {
-      activeIds.add(t.id);
-      occupiedPlots.add(t.plotId);
-      const key = `${t.type}_${t.tier}_${t.branch}`;
-      let vis = this.towerVisuals.get(t.id);
-
-      if (!vis || vis.key !== key) {
-        if (vis) this.root.remove(vis.group);
-        const created = this.factory.createTowerMesh(t.type, t.tier, t.branch);
-        created.group.position.set(t.x, 0, t.z);
-
-        const fallbackSuppressed = new THREE.Mesh(this.suppressRingGeo, this.suppressMat);
-        fallbackSuppressed.position.y = 2.85;
-        fallbackSuppressed.visible = false;
-        fallbackSuppressed.userData.skipOutline = true;
-        created.group.add(fallbackSuppressed);
-
-        this.root.add(created.group);
-        vis = { key, ...created, fallbackSuppressed };
-        this.towerVisuals.set(t.id, vis);
+  /**
+   * Push prop + cottage emitters (reused every frame; pure references, no allocation).
+   * Camp-area prop emitters follow the warcamp's visible tier: forge fires from stage 2,
+   * braziers / holy fires from stage 3; lanterns, crystals, embers & mist vents always burn.
+   * The showcase diorama passes stage 3 so the full camp is lit.
+   */
+  private pushStaticEmitters(emitters: AmbientEmitter[], stage: number): void {
+    const campX = this.map.warcampAnchor.x;
+    const campZ = this.map.warcampAnchor.z;
+    const campR2 = 8.5 * 8.5;
+    for (let i = 0; i < this.propEmitters.length; i++) {
+      const em = this.propEmitters[i];
+      const dx = em.x - campX;
+      const dz = em.z - campZ;
+      if (dx * dx + dz * dz <= campR2) {
+        if (em.kind === 'forge' && stage < 2) continue;
+        if ((em.kind === 'brazier' || em.kind === 'holy') && stage < 3) continue;
       }
-
-      // Animate parts (slow down slightly when suppressed)
-      const { parts } = vis;
-      const animScale = t.suppressedTimer > 0 ? 0.12 : 1.0;
-
-      if (parts.crystal) {
-        if (parts.crystal.userData.baseY === undefined) {
-          parts.crystal.userData.baseY = parts.crystal.position.y;
-        }
-        parts.crystal.rotation.y += dt * 1.4 * animScale;
-        parts.crystal.position.y =
-          (parts.crystal.userData.baseY as number) +
-          Math.sin(time * 3.0 + t.id) * 0.08 * animScale;
-      }
-      if (parts.orbit) {
-        parts.orbit.rotation.y += dt * (t.type === 'spire' ? 2.6 : 1.0) * animScale;
-        // Flap wings on any orbiting mini bats inside roost
-        parts.orbit.traverse((child) => {
-          if (child.name === 'leftWing') {
-            child.rotation.z = Math.sin(time * 24 + t.id) * 0.55;
-          } else if (child.name === 'rightWing') {
-            child.rotation.z = -Math.sin(time * 24 + t.id) * 0.55;
-          }
-        });
-      }
-      if (parts.turret) {
-        parts.turret.rotation.y = t.aimAngle;
-        const recoil = t.recoilTimer > 0 ? Math.sin((t.recoilTimer / 0.18) * Math.PI) * 0.22 : 0;
-        parts.turret.position.z = -Math.cos(t.aimAngle) * recoil;
-        parts.turret.position.x = -Math.sin(t.aimAngle) * recoil;
-      }
-      if (parts.block0 && parts.block1 && parts.block2) {
-        parts.block0.rotation.y += dt * 0.6 * animScale;
-        parts.block1.rotation.y -= dt * 0.9 * animScale;
-        parts.block2.rotation.y += dt * 1.25 * animScale;
-      }
-      if (parts.sunRing) {
-        parts.sunRing.rotation.y += dt * 1.1 * animScale;
-        parts.sunRing.rotation.x = Math.sin(time * 1.5) * 0.15;
-      }
-      if (parts.liquid) {
-        if (parts.liquid.userData.baseY === undefined) {
-          parts.liquid.userData.baseY = parts.liquid.position.y;
-        }
-        parts.liquid.position.y =
-          (parts.liquid.userData.baseY as number) + Math.sin(time * 4.5 + t.id) * 0.025;
-        parts.liquid.rotation.y += dt * 0.35 * animScale;
-      }
-
-      // Vein Prism spinning lens & gyroscope rings (accelerate dramatically with beamHeat!)
-      const heatBoost = 1 + t.beamHeat * 5.2;
-      if (parts.lens) {
-        parts.lens.rotation.y += dt * (t.beamActive ? 3.5 * heatBoost : 1.1) * animScale;
-        parts.lens.rotation.x = Math.sin(time * 2.5 + t.id) * 0.18;
-      }
-      if (parts.ring1) {
-        parts.ring1.rotation.y += dt * 1.8 * heatBoost * animScale;
-        parts.ring1.rotation.z = Math.sin(time * 1.9 + t.id) * 0.32;
-      }
-      if (parts.ring2) {
-        parts.ring2.rotation.x += dt * 2.2 * heatBoost * animScale;
-        parts.ring2.rotation.y -= dt * 1.4 * heatBoost * animScale;
-      }
-
-      if (parts.debuff) {
-        if (parts.debuff.userData.baseY === undefined) {
-          parts.debuff.userData.baseY = parts.debuff.position.y;
-        }
-        parts.debuff.visible = t.auraDebuffed;
-        if (t.auraDebuffed) {
-          parts.debuff.rotation.y += dt * 3.0;
-          parts.debuff.position.y =
-            (parts.debuff.userData.baseY as number) + Math.sin(time * 6) * 0.12;
-        }
-      }
-
-      if (parts.suppressed) {
-        if (parts.suppressed.userData.baseY === undefined) {
-          parts.suppressed.userData.baseY = parts.suppressed.position.y;
-        }
-        parts.suppressed.visible = t.suppressedTimer > 0;
-        if (t.suppressedTimer > 0) {
-          parts.suppressed.rotation.y += dt * 4.5;
-          parts.suppressed.position.y =
-            (parts.suppressed.userData.baseY as number) + Math.sin(time * 9) * 0.12;
-        }
-        vis.fallbackSuppressed.visible = false;
-      } else {
-        vis.fallbackSuppressed.visible = t.suppressedTimer > 0;
-        if (t.suppressedTimer > 0) {
-          vis.fallbackSuppressed.rotation.z += dt * 4.2;
-          vis.fallbackSuppressed.position.y = 2.95 + Math.sin(time * 10 + t.id) * 0.12;
-        }
-      }
+      emitters.push(em);
     }
-
-    // Hide empty rune ring on occupied plots
-    for (const [plotId, plinth] of mapScene.plotMeshes.entries()) {
-      const ring = plinth.getObjectByName('plotRuneRing');
-      if (ring) ring.visible = !occupiedPlots.has(plotId);
-    }
-
-    for (const [id, vis] of this.towerVisuals.entries()) {
-      if (!activeIds.has(id)) {
-        this.root.remove(vis.group);
-        this.towerVisuals.delete(id);
-      }
+    for (const c of this.cottageEmitterSpecs) {
+      emitters.push({ key: c.key, kind: 'chimney', x: c.pos.x, y: c.pos.y, z: c.pos.z });
     }
   }
 
-  private syncEnemies(enemies: EnemyEntity[], camera: THREE.Camera, time: number, dt: number): void {
-    const activeIds = new Set<number>();
+  /** Ambient spark kind for optional `glowTip` sockets (censer, staff, blade). */
+  private glowTipKind(type: EnemyType): AmbientKind | null {
+    if (type === 'zealot') return 'embers';
+    if (type === 'cleric' || type === 'inquisitor' || type === 'seraph') return 'holy';
+    return null;
+  }
 
-    for (const e of enemies) {
-      activeIds.add(e.id);
-      let vis = this.enemyVisuals.get(e.id);
+  /** Toggle + animate an enemy's absorb-shield bubble. */
+  private syncShield(view: EnemyView, active: boolean, frac: number, phase: number, time: number): void {
+    const sm = view.shieldMesh;
+    if (!sm) return;
+    sm.visible = active;
+    if (!active) return;
+    let base = this.shieldBase.get(sm);
+    if (base === undefined) {
+      base = sm.scale.x || 1;
+      this.shieldBase.set(sm, base);
+    }
+    const f = Math.max(0, Math.min(1, frac));
+    const pulse = 1 + 0.05 * Math.sin(time * 5.2 + phase) + 0.02 * Math.sin(time * 9.1 + phase * 2);
+    sm.scale.setScalar(base * pulse * (0.9 + 0.1 * f));
+    sm.rotation.y = time * 0.8 + phase;
+    const mat = sm.material as unknown as THREE.ShaderMaterial | null;
+    if (mat && mat.uniforms) {
+      if (mat.uniforms.uTime) mat.uniforms.uTime.value = time;
+      if (mat.uniforms.uOpacity) mat.uniforms.uOpacity.value = 0.5 + 0.32 * f + 0.08 * Math.sin(time * 4.4 + phase);
+    }
+  }
 
-      if (!vis) {
-        const created = this.factory.createEnemy(e.type, e.variant ?? 0);
-        const isBoss = e.isBoss || e.type === 'inquisitor';
+  /* ================================================================ */
+  /* Showcase diorama (title screen backdrop)                         */
+  /* ================================================================ */
 
-        const hpBarBg = new THREE.Mesh(
-          isBoss ? this.bossHpBgGeo : this.hpBgGeo,
-          this.hpBgMat
-        );
-        hpBarBg.position.y = isBoss
-          ? 2.85
-          : e.type === 'witch_hunter'
-          ? 1.98
-          : e.type === 'knight'
-          ? 1.72
-          : e.type === 'arbalest'
-          ? 1.56
-          : 1.38;
-        hpBarBg.userData.skipOutline = true;
-        hpBarBg.visible = isBoss;
+  private initShowcase(): void {
+    const plots = this.map.towerPlots;
+    const n = plots.length;
+    const used = new Set<number>();
+    const pick = (frac: number, required: boolean): number => {
+      if (n === 0) return -1;
+      let idx = Math.max(0, Math.min(n - 1, Math.floor(n * frac)));
+      let tries = 0;
+      while (used.has(idx) && tries < n) {
+        idx = (idx + 1) % n;
+        tries++;
+      }
+      if (used.has(idx)) {
+        // Fewer plots than showcase towers: overlap the requested slot instead of bailing out.
+        return required ? Math.max(0, Math.min(n - 1, Math.floor(n * frac))) : -1;
+      }
+      used.add(idx);
+      return idx;
+    };
 
-        let hpBarTrim: THREE.Mesh | undefined;
-        if (isBoss) {
-          hpBarTrim = new THREE.Mesh(this.bossHpTrimGeo, this.bossHpTrimMat);
-          hpBarTrim.position.set(0, 0, -0.01);
-          hpBarTrim.userData.skipOutline = true;
-          hpBarBg.add(hpBarTrim);
-        }
-
-        const hpBarFill = new THREE.Mesh(
-          isBoss ? this.bossHpFillGeo : this.hpFillGeo,
-          isBoss ? this.bossHpFillMat : this.hpFillMat
-        );
-        hpBarFill.position.set(0, 0, 0.01);
-        hpBarFill.userData.skipOutline = true;
-        hpBarBg.add(hpBarFill);
-        created.group.add(hpBarBg);
-
-        // Status indicator rings
-        const stunRing = new THREE.Mesh(this.statusRingGeo, this.stunRingMat);
-        stunRing.position.y = isBoss ? 2.4 : 1.55;
-        stunRing.visible = false;
-        stunRing.userData.skipOutline = true;
-        created.group.add(stunRing);
-
-        const shredRing = new THREE.Mesh(this.shredRingGeo, this.shredRingMat);
-        shredRing.position.y = 0.09;
-        shredRing.scale.setScalar(isBoss ? 1.55 : 1.0);
-        shredRing.visible = false;
-        shredRing.userData.skipOutline = true;
-        created.group.add(shredRing);
-
-        const silenceRing = new THREE.Mesh(this.statusRingGeo, this.silenceRingMat);
-        silenceRing.position.y = 1.65;
-        silenceRing.scale.setScalar(1.25);
-        silenceRing.visible = false;
-        silenceRing.userData.skipOutline = true;
-        created.group.add(silenceRing);
-
-        this.root.add(created.group);
-        vis = {
-          ...created,
-          hpBarBg,
-          hpBarFill,
-          hpBarTrim,
-          hpFillWidth: isBoss ? 1.66 : 0.72,
-          stunRing,
-          shredRing,
-          silenceRing,
-          sparkTimer: 0,
+    for (const sp of SHOWCASE_TOWERS) {
+      const plotIdx = pick(sp.frac, sp.required);
+      if (plotIdx < 0) continue;
+      const plot = plots[plotIdx];
+      const view = buildTower(this.kit, sp.type, sp.level, sp.branch);
+      view.group.position.set(plot.x, 0, plot.z);
+      this.scene.add(view.group);
+      let beam: DemoBeamTower | null = null;
+      if (sp.type === 'beam') {
+        beam = {
+          id: `demo_beam_${sp.branch ?? 'x'}_${plot.id}`,
+          type: 'beam',
+          level: sp.level,
+          branch: sp.branch,
+          x: plot.x,
+          z: plot.z,
+          beamActive: false,
+          beamHeat: 0,
+          beamTargetIds: [],
+          aimX: plot.x,
+          aimZ: plot.z + 1,
+          aimActive: false,
         };
-        this.enemyVisuals.set(e.id, vis);
+        this.demoBeamTowers.push(beam);
+        if (sp.branch === 'A' && !this.demoEclipseBeam) this.demoEclipseBeam = beam;
+        else if (sp.branch === 'B' && !this.demoPrismBeam) this.demoPrismBeam = beam;
       }
-
-      vis.group.position.set(e.x, 0, e.z);
-      vis.body.rotation.y = e.heading;
-
-      // Articulated limb / weapon / cape walk cycles
-      const p = e.walkPhase;
-      const isFrozen = e.stunTimer > 0 || e.snareTimer > 0;
-      const swing = isFrozen ? 0 : Math.sin(p);
-
-      if (vis.parts.leftLeg) vis.parts.leftLeg.rotation.x = swing * 0.65;
-      if (vis.parts.rightLeg) vis.parts.rightLeg.rotation.x = -swing * 0.65;
-      if (vis.parts.leftArm) vis.parts.leftArm.rotation.x = -swing * 0.45;
-      if (vis.parts.rightArm) vis.parts.rightArm.rotation.x = swing * 0.45;
-      if (vis.parts.shieldArm) vis.parts.shieldArm.rotation.x = -swing * 0.2;
-      if (vis.parts.weapon) {
-        vis.parts.weapon.rotation.x = -swing * 0.32 + (e.type === 'arbalest' ? -0.2 : 0);
+      if (sp.type === 'tesla' && !this.demoTesla) {
+        // `muzzleY` is optional on TowerView; read defensively while meshFactory evolves.
+        const mv = view as TowerView & { muzzleY?: number };
+        const top = typeof mv.muzzleY === 'number' ? mv.muzzleY : view.topY;
+        this.demoTesla = { x: plot.x, z: plot.z, topY: top + 0.12 };
       }
-      if (vis.parts.cape) {
-        vis.parts.cape.rotation.x = isFrozen ? 0.08 : 0.14 + Math.abs(swing) * 0.18 + Math.sin(time * 4 + e.id) * 0.06;
+      this.demoTowerRecords.push({ view, x: plot.x, z: plot.z, type: sp.type, beam });
+      const pad = this.staticMap.plotPads.get(plot.id);
+      if (pad) pad.visible = false;
+    }
+
+    // Fully built cozy village behind the gate
+    this.map.villagePlots.forEach((vp, i) => {
+      const level = CIVIC_SHOWCASE_LEVELS[i % CIVIC_SHOWCASE_LEVELS.length];
+      const cv = buildCivicBuilding(this.kit, vp.buildingType, level);
+      cv.group.position.set(vp.x, 0, vp.z);
+      cv.group.rotation.y = vp.rotationY;
+      this.scene.add(cv.group);
+      this.demoCivics.push({ key: `${vp.buildingType}_${level}`, group: cv.group, view: cv, pop: 0 });
+    });
+
+    // Warcamp dressed to its middle stage in the backdrop
+    this.staticMap.warcamp.tiers[1].visible = true;
+    this.staticMap.warcamp.tiers[2].visible = true;
+    this.displayedStage = 2;
+    this.showcaseCastle = { interval: 2.4, acc: 0 };
+    this.showcaseTesla = { interval: 3.3, acc: 1.2, pulse: 0 };
+
+    // Marching figurine parade along the lanes (new roster included; guarded for empty lane sets).
+    const lanes = getMapLanes(this.map);
+    if (lanes.length > 0) {
+      SHOWCASE_PARADE.forEach((spec, i) => {
+        const laneIndex = (i + 1) % lanes.length;
+        const lane = lanes[laneIndex];
+        const view = buildEnemy(this.kit, spec.type);
+        view.group.scale.setScalar(ENEMIES[spec.type]?.size ?? 1);
+        this.scene.add(view.group);
+        this.demoActors.push({
+          view,
+          laneIndex,
+          dist: spec.frac * lane.length,
+          speed: PARADE_SPEEDS[spec.type] ?? 1.2,
+          phase: i * 1.37,
+          type: spec.type,
+        });
+      });
+    }
+
+    // Fake enemy records for the showcase beams/swoop targets (ids in a private demo range).
+    for (let i = 0; i < 3; i++) this.demoBeamEnemies.push({ id: 90001 + i, x: 0, z: 0, dead: true });
+  }
+
+  /** Advance the title-screen diorama with real frame delta. */
+  syncShowcase(dt: number): void {
+    this.syncShowcaseScene(dt);
+  }
+
+  private syncShowcaseScene(dt: number): void {
+    const safeDt = Math.min(Math.max(dt, 0), 0.1);
+    this.time += safeDt;
+    this.kit.updateTime(this.time);
+    this.staticMap.updateStatic(this.time, safeDt, 1);
+
+    const lanes = getMapLanes(this.map);
+    const emitters: AmbientEmitter[] = [];
+    // Showcase diorama: treat the warcamp as fully raised (stage 3) so every camp prop emitter burns.
+    this.pushStaticEmitters(emitters, 3);
+    for (const em of this.campEmitters) {
+      if (em.tier <= this.displayedStage) emitters.push({ key: em.key, kind: em.kind, x: em.pos.x, y: em.pos.y, z: em.pos.z });
+    }
+
+    // Demo actors march & loop along the lane
+    for (let i = 0; i < this.demoActors.length; i++) {
+      if (lanes.length === 0) break;
+      const a = this.demoActors[i];
+      const lane = lanes[a.laneIndex % lanes.length] ?? lanes[0];
+      if (!lane) continue;
+      a.dist += a.speed * safeDt;
+      if (a.dist > lane.length - 0.5) a.dist = 0.4;
+      const s = sampleLane(lane, a.dist, this.sampleA);
+      a.view.group.position.set(s.x, 0, s.z);
+      a.view.group.rotation.y = Math.atan2(s.dirX, s.dirZ);
+      a.view.tick(this.time + a.phase, safeDt);
+      if (a.view.auraMesh) a.view.auraMesh.visible = true;
+      this.syncShield(a.view, a.type === 'paladin', 1, a.phase, this.time);
+      if (a.view.flameTip && a.type === 'torchbearer') {
+        a.view.group.updateMatrixWorld(true);
+        a.view.flameTip.getWorldPosition(this.tmpVec);
+        emitters.push({ key: `demo_torch_${a.phase}`, kind: 'torch', x: this.tmpVec.x, y: this.tmpVec.y, z: this.tmpVec.z });
+      } else if (a.view.glowTip) {
+        const kind = this.glowTipKind(a.type);
+        if (kind) {
+          a.view.group.updateMatrixWorld(true);
+          a.view.glowTip.getWorldPosition(this.tmpVec);
+          emitters.push({ key: `demo_tip_${a.phase}`, kind, x: this.tmpVec.x, y: this.tmpVec.y, z: this.tmpVec.z });
+        }
       }
-      if (vis.parts.brazierFlames) {
-        vis.parts.brazierFlames.children.forEach((bf, bi) => {
-          bf.rotation.y += dt * 9;
-          bf.scale.y = 1.45 + Math.sin(time * 20 + bi * 2.1) * 0.3;
+    }
+
+    // Showcase beams: Eclipse Ray sweeps a solar lance through the parade, then Prism of Ruin splits onto three actors.
+    const cyc = this.time % 9.304; // slightly off 9s so phase lines never sync up with other timers
+    const cycleIdx = Math.floor(this.time / 9.304);
+    const actorCount = this.demoActors.length;
+    for (let i = 0; i < this.demoBeamEnemies.length; i++) this.demoBeamEnemies[i].dead = true;
+
+    const eclipse = this.demoEclipseBeam;
+    if (eclipse) {
+      const active = actorCount > 0 && cyc >= 0.25 && cyc < 3.1;
+      eclipse.beamActive = active;
+      eclipse.aimActive = active;
+      eclipse.beamTargetIds.length = 0;
+      if (active) {
+        const a = this.demoActors[(((cycleIdx * 3 + 2) % actorCount) + actorCount) % actorCount];
+        const p = a.view.group.position;
+        eclipse.aimX = p.x;
+        eclipse.aimZ = p.z;
+        eclipse.beamTargetIds.push(90001);
+        // `beamHeat` runs up to the branch rampMax (Eclipse 1.5) — emulate the full ramp in the diorama.
+        eclipse.beamHeat = Math.min(1.5, ((cyc - 0.25) / 1.6) * 1.5);
+        const e0 = this.demoBeamEnemies[0];
+        e0.id = 90001;
+        e0.x = p.x;
+        e0.z = p.z;
+        e0.dead = false;
+      } else {
+        eclipse.beamHeat = 0;
+      }
+    }
+
+    const prism = this.demoPrismBeam;
+    if (prism) {
+      const active = actorCount > 0 && cyc >= 3.5 && cyc < 6.3;
+      prism.beamActive = active;
+      prism.aimActive = active;
+      prism.beamTargetIds.length = 0;
+      if (active) {
+        const baseIdx = cycleIdx * 2 + 1;
+        const count = Math.min(3, this.demoBeamEnemies.length, actorCount);
+        for (let k = 0; k < count; k++) {
+          const a = this.demoActors[(((baseIdx + k * 4) % actorCount) + actorCount) % actorCount];
+          const p = a.view.group.position;
+          const e = this.demoBeamEnemies[k];
+          e.id = 90001 + k;
+          e.x = p.x;
+          e.z = p.z;
+          e.dead = false;
+          prism.beamTargetIds.push(90001 + k);
+        }
+        if (count > 0) {
+          prism.aimX = this.demoBeamEnemies[0].x;
+          prism.aimZ = this.demoBeamEnemies[0].z;
+        }
+        prism.beamHeat = Math.min(0.8, ((cyc - 3.5) / 1.5) * 0.8);
+      } else {
+        prism.beamHeat = 0;
+      }
+    }
+    // `syncBeams` only reads id/type/level/branch/x/z/beam* fields, so the lightweight demo records are safe.
+    this.vfx.syncBeams(this.demoBeamTowers as unknown as TowerState[], this.demoBeamEnemies as unknown as EnemyState[], this.time);
+
+    // Demo towers idle / fire animation
+    const teslaPulse = this.showcaseTesla ? this.showcaseTesla.pulse : 0;
+    for (const rec of this.demoTowerRecords) {
+      const b = rec.beam;
+      const firing = b ? b.beamActive : rec.type === 'tesla' && teslaPulse > 0;
+      const aimYaw = b && b.aimActive ? Math.atan2(b.aimX - b.x, b.aimZ - b.z) : undefined;
+      rec.view.tick(this.time, safeDt, {
+        auraSlowed: false,
+        beaconBoosted: rec.type === 'spire' || rec.type === 'cauldron',
+        beaconProtected: rec.type !== 'obelisk',
+        disabled: false,
+        beamHeat: b ? b.beamHeat : undefined,
+        firing,
+        aimYaw,
+      });
+    }
+    for (const cv of this.demoCivics) cv.view?.tick(this.time, safeDt);
+
+    // Occasional harmless Crimson Swoop ribbon for eye candy in the diorama.
+    if (this.showcaseCastle) {
+      this.showcaseCastle.acc += safeDt;
+      if (this.showcaseCastle.acc >= this.showcaseCastle.interval) {
+        this.showcaseCastle.acc = 0;
+        const target = this.demoActors[Math.floor(Math.random() * this.demoActors.length)];
+        if (target && lanes.length > 0) {
+          const lane = lanes[target.laneIndex % lanes.length] ?? lanes[0];
+          if (lane) {
+            const lead = sampleLane(lane, Math.min(Math.max(0.2, lane.length - 1), target.dist + 1.6), this.sampleB);
+            const angle = Math.atan2(lead.dirX, lead.dirZ);
+            this.vfx.spellSwoopCast(lead.x, lead.z, angle);
+          }
+        }
+      }
+    }
+
+    // Occasional Tempest chain lightning from the showcase coil hopping between parade actors.
+    if (this.showcaseTesla) {
+      this.showcaseTesla.pulse = Math.max(0, this.showcaseTesla.pulse - safeDt);
+      this.showcaseTesla.acc += safeDt;
+      if (this.showcaseTesla.acc >= this.showcaseTesla.interval) {
+        this.showcaseTesla.acc = 0;
+        this.showcaseTesla.pulse = 0.34;
+        const tesla = this.demoTesla;
+        if (tesla && this.demoActors.length >= 3) {
+          const pts = this.showcaseZapPoints;
+          pts[0].x = tesla.x;
+          pts[0].y = tesla.topY;
+          pts[0].z = tesla.z;
+          const base = Math.floor(Math.random() * this.demoActors.length);
+          for (let k = 1; k < pts.length; k++) {
+            const a = this.demoActors[(base + k * 2) % this.demoActors.length];
+            const p = a.view.group.position;
+            pts[k].x = p.x;
+            pts[k].y = 0.72;
+            pts[k].z = p.z;
+          }
+          this.vfx.teslaZap(pts, true);
+        }
+      }
+    }
+
+    this.vfx.tickAmbient(safeDt, emitters);
+    this.vfx.update(safeDt);
+  }
+
+  /* ================================================================ */
+  /* Live match sync                                                   */
+  /* ================================================================ */
+
+  sync(state: GameState, dt: number): void {
+    const safeDt = Math.min(Math.max(dt, 0), 0.1);
+    this.time += safeDt;
+    this.kit.updateTime(this.time);
+    this.staticMap.updateStatic(this.time, safeDt, state.gateHp / state.gateMaxHp);
+
+    /* --- Warcamp tiers --- */
+    const stage = state.warcampStage;
+    if (stage !== this.displayedStage) {
+      const hadStage = this.displayedStage > 0;
+      this.displayedStage = stage;
+      this.staticMap.warcamp.tiers[1].visible = stage >= 2;
+      this.staticMap.warcamp.tiers[2].visible = stage >= 3;
+      if (hadStage && stage >= 2) {
+        const camp = this.map.warcampAnchor;
+        this.vfx.dustBurst(camp.x, camp.z, 2.8, true);
+        this.vfx.spawnPopup(stage === 2 ? 'SIEGE OUTPOST RAISED' : 'CRUSADE FORTRESS RISES', camp.x, camp.z, 'info');
+      }
+    }
+
+    /* --- Tower plot pads hidden where towers stand --- */
+    const occupied = new Set(state.towers.map((t) => t.plotId));
+    for (const [plotId, pad] of this.staticMap.plotPads) {
+      pad.visible = !occupied.has(plotId);
+    }
+
+    /* --- Towers --- */
+    const seenTowers = new Set<string>();
+    for (const t of state.towers) {
+      seenTowers.add(t.id);
+      const key = `${t.type}_${t.level}_${t.branch ?? '-'}`;
+      let rec = this.towerRecords.get(t.id);
+      if (!rec || rec.key !== key) {
+        if (rec) this.scene.remove(rec.view.group);
+        const view = buildTower(this.kit, t.type, t.level, t.branch);
+        view.group.position.set(t.x, 0, t.z);
+        this.scene.add(view.group);
+        rec = { key, view, lastShots: t.shotsFired };
+        this.towerRecords.set(t.id, rec);
+      }
+      if (t.shotsFired !== rec.lastShots) {
+        rec.lastShots = t.shotsFired;
+        rec.view.recoil = 1;
+      }
+      const isBeacon = t.type === 'obelisk' && t.level === 3 && t.branch === 'B';
+      const disabled = state.clock < (t.disabledUntil ?? 0);
+      const aimX = t.aimX ?? t.x;
+      const aimZ = t.aimZ ?? t.z;
+      rec.view.tick(this.time, safeDt, {
+        auraSlowed: t.auraSlowed,
+        beaconBoosted: t.beaconBoosted && !isBeacon,
+        beaconProtected: t.beaconProtected,
+        disabled,
+        beamHeat: t.beamHeat ?? 0,
+        firing: t.aimActive || t.beamActive,
+        aimYaw: t.aimActive ? Math.atan2(aimX - t.x, aimZ - t.z) : undefined,
+      });
+    }
+    for (const [id, rec] of this.towerRecords) {
+      if (seenTowers.has(id)) continue;
+      this.scene.remove(rec.view.group);
+      this.towerRecords.delete(id);
+    }
+
+    /* --- Village civic plots --- */
+    const seenCivic = new Set<string>();
+    for (const b of state.buildings) {
+      seenCivic.add(b.plotId);
+      const vp = this.map.villagePlots.find((v) => v.id === b.plotId);
+      if (!vp) continue;
+      const key = `${b.type}_${b.level}`;
+      let rec = this.civicRecords.get(b.plotId);
+      if (!rec || rec.key !== key) {
+        const isUpgrade = !!rec;
+        if (rec) this.scene.remove(rec.group);
+        let group: THREE.Group;
+        let view: CivicView | null = null;
+        if (b.level === 0) {
+          group = buildCivicFoundation(this.kit, b.type as BuildingType);
+        } else {
+          view = buildCivicBuilding(this.kit, b.type as BuildingType, b.level);
+          group = view.group;
+        }
+        group.position.set(vp.x, 0, vp.z);
+        group.rotation.y = vp.rotationY;
+        this.scene.add(group);
+        rec = { key, group, view, pop: isUpgrade ? 0.42 : 0 };
+        this.civicRecords.set(b.plotId, rec);
+      }
+      if (rec.view) rec.view.tick(this.time, safeDt);
+      if (rec.pop > 0) {
+        rec.pop = Math.max(0, rec.pop - safeDt);
+        const f = 1 - rec.pop / 0.42;
+        const s = 1 + Math.sin(f * Math.PI) * 0.14;
+        rec.group.scale.setScalar(s);
+      } else {
+        rec.group.scale.setScalar(1);
+      }
+    }
+    for (const [id, rec] of this.civicRecords) {
+      if (seenCivic.has(id)) continue;
+      this.scene.remove(rec.group);
+      this.civicRecords.delete(id);
+    }
+
+    /* --- Enemies --- */
+    const emitters: AmbientEmitter[] = [];
+    this.pushStaticEmitters(emitters, stage);
+    for (const em of this.campEmitters) {
+      if (em.tier <= stage) emitters.push({ key: em.key, kind: em.kind, x: em.pos.x, y: em.pos.y, z: em.pos.z });
+    }
+
+    const seenEnemies = new Set<number>();
+    const now = this.time;
+    for (const e of state.enemies) {
+      if (e.dead) continue;
+      seenEnemies.add(e.id);
+      let view = this.enemyViews.get(e.id);
+      if (!view) {
+        view = buildEnemy(this.kit, e.type);
+        // Enemy base size (siege ram, Grand Inquisitor) × Veteran / Elite variant scale.
+        view.group.scale.setScalar((ENEMIES[e.type]?.size ?? 1) * (ENEMY_VARIANTS[e.variant]?.scale ?? 1));
+        this.enemyViews.set(e.id, view);
+        this.scene.add(view.group);
+      }
+      view.group.position.set(e.x, 0, e.z);
+      view.group.rotation.y = Math.atan2(e.dirX, e.dirZ);
+      view.tick(now + e.id * 0.37, safeDt);
+      const flash = Math.max(0, Math.min(1, e.hitFlash / 0.08));
+      for (const u of view.flashUniforms) u.uHitFlash.value = flash;
+      if (view.auraMesh) view.auraMesh.visible = e.auraActive;
+      this.syncShield(view, e.shield > 0, e.shieldMax > 0 ? e.shield / e.shieldMax : 1, e.id * 0.37, now);
+      if (view.flameTip && e.type === 'torchbearer') {
+        view.group.updateMatrixWorld(true);
+        view.flameTip.getWorldPosition(this.tmpVec);
+        emitters.push({ key: `torch_${e.id}`, kind: 'torch', x: this.tmpVec.x, y: this.tmpVec.y, z: this.tmpVec.z });
+      } else if (view.glowTip) {
+        const kind = this.glowTipKind(e.type);
+        if (kind) {
+          view.group.updateMatrixWorld(true);
+          view.glowTip.getWorldPosition(this.tmpVec);
+          emitters.push({ key: `tip_${e.id}`, kind, x: this.tmpVec.x, y: this.tmpVec.y, z: this.tmpVec.z });
+        }
+      }
+    }
+    for (const [id, view] of this.enemyViews) {
+      if (seenEnemies.has(id)) continue;
+      this.scene.remove(view.group);
+      this.enemyViews.delete(id);
+    }
+
+    /* --- Tower-based ambient emitters (Boiling Miasma vents) --- */
+    for (const t of state.towers) {
+      if (t.type === 'cauldron' && t.level === 3 && t.branch === 'A') {
+        emitters.push({ key: `vent_${t.id}`, kind: 'mistVent', x: t.x, y: 2.62, z: t.z });
+      }
+    }
+
+    /* --- Diegetic pre-wave staging formations outside the warcamp gate --- */
+    this.syncStaging(state, safeDt, emitters);
+
+    /* --- Continuous beams (after enemies so target lookups see live positions) --- */
+    this.vfx.syncBeams(state.towers, state.enemies, this.time);
+
+    /* --- Projectiles / zones / ambient particles / weather --- */
+    this.vfx.syncProjectiles(state.projectiles, safeDt);
+    this.vfx.syncZones(state.zones, this.time);
+    this.vfx.tickAmbient(safeDt, emitters);
+
+    /* --- Blood Moon overlay: rise ~0.3s, hold, fade out over the final 1.2s --- */
+    const remaining = (state.bloodMoonUntil ?? 0) - state.clock;
+    const moonTarget = remaining > 0 ? Math.min(1, remaining / 1.2) : 0;
+    if (this.moonAlpha < moonTarget) {
+      this.moonAlpha = Math.min(moonTarget, this.moonAlpha + safeDt * 3.4);
+    } else if (this.moonAlpha > moonTarget) {
+      this.moonAlpha = Math.max(moonTarget, this.moonAlpha - safeDt * (remaining > 0 ? 1.3 : 2.4));
+    }
+    this.vfx.setBloodMoon(this.moonAlpha);
+
+    /* --- Umbral Veil overlay: rise ~0.3s, hold, fade out over the final 1.2s --- */
+    const veilRemaining = (state.veilUntil ?? 0) - state.clock;
+    const veilTarget = veilRemaining > 0 ? Math.min(1, veilRemaining / 1.2) : 0;
+    if (this.veilAlpha < veilTarget) {
+      this.veilAlpha = Math.min(veilTarget, this.veilAlpha + safeDt * 3.4);
+    } else if (this.veilAlpha > veilTarget) {
+      this.veilAlpha = Math.max(veilTarget, this.veilAlpha - safeDt * (veilRemaining > 0 ? 1.3 : 2.4));
+    }
+    this.vfx.setVeil(this.veilAlpha);
+
+    this.vfx.update(safeDt);
+
+    this.prevPhase = state.phase;
+  }
+
+  private syncStaging(state: GameState, dt: number, emitters: AmbientEmitter[]): void {
+    const shouldShow = state.phase === 'interwave' && state.waveIndex < waveCountForMap(this.map.id) && state.stagingRoster.length > 0;
+    if (shouldShow) {
+      const sig = `${state.waveIndex}:${state.stagingRoster.join(',')}`;
+      if (sig !== this.stagedSignature) {
+        this.stagedSignature = sig;
+        for (const child of [...this.stagedRoot.children]) this.stagedRoot.remove(child);
+        this.stagedFigures = [];
+        const roster = state.stagingRoster.slice(0, 16);
+        const n = roster.length;
+        // Adaptive grid: 1–4 → single row, 5–8 → 4 cols, 9–12 → 5 cols, 13–16 → 6 cols.
+        const cols = n <= 4 ? Math.max(1, n) : n <= 8 ? 4 : n <= 12 ? 5 : 6;
+        const rows = Math.ceil(n / cols);
+        const spacing = 0.8;
+        roster.forEach((type, i) => {
+          const row = Math.floor(i / cols);
+          const col = i % cols;
+          const inRow = Math.min(cols, n - row * cols);
+          const lx = (col - (inRow - 1) / 2) * spacing;
+          const lz = 0.4 - row * spacing + ((rows - 1) * spacing) / 2;
+          const view = buildEnemy(this.kit, type);
+          view.group.position.set(lx, 0, lz);
+          view.group.rotation.y = 0;
+          view.group.scale.setScalar(ENEMIES[type]?.size ?? 1);
+          // Staged troops stand at ease (no giant aura rings or shields cluttering the gate).
+          if (view.auraMesh) view.auraMesh.visible = false;
+          if (view.shieldMesh) view.shieldMesh.visible = false;
+          this.stagedRoot.add(view.group);
+          this.stagedFigures.push({ view, phase: i * 0.73 });
         });
       }
-      if (vis.parts.seals) {
-        vis.parts.seals.rotation.y += dt * 1.1;
+      this.stagedRoot.visible = true;
+      for (let i = 0; i < this.stagedFigures.length; i++) {
+        const f = this.stagedFigures[i];
+        f.view.tick(this.time + f.phase, dt * 0.55);
+        const flash = f.view.flashUniforms;
+        for (const u of flash) u.uHitFlash.value = 0;
+        // Keep the formation tidy even if a tick() toggles these internally.
+        if (f.view.auraMesh) f.view.auraMesh.visible = false;
+        if (f.view.shieldMesh) f.view.shieldMesh.visible = false;
+        // A couple of idle barrels & weapons catch the firelight — tiny sway
+        const base = this.stagedRoot.children[i];
+        if (base) base.rotation.y = Math.sin(this.time * 0.7 + f.phase) * 0.06;
       }
-
-      // Archetype motion
-      if (e.type === 'militia') {
-        vis.body.position.y = isFrozen ? 0 : Math.abs(swing) * 0.12;
-        vis.body.rotation.z = swing * 0.11;
-      } else if (e.type === 'torchbearer') {
-        vis.body.position.y = isFrozen ? 0 : Math.abs(swing) * 0.15;
-        if (vis.parts.flame) {
-          vis.parts.flame.rotation.y += dt * 10;
-          vis.parts.flame.scale.y = 1.35 + Math.sin(time * 22 + e.id) * 0.3;
-        }
-        vis.sparkTimer += dt;
-        if (vis.sparkTimer > 0.18) {
-          vis.sparkTimer = 0;
-          this.vfx.spawnBurst(e.x, 1.05, e.z, 1, 'orange', 1.2);
-        }
-      } else if (e.type === 'knight') {
-        vis.body.position.y = isFrozen ? 0 : Math.abs(swing) * 0.08;
-        vis.body.rotation.z = swing * 0.06;
-      } else if (e.type === 'arbalest') {
-        vis.body.position.y = isFrozen ? 0 : Math.abs(swing) * 0.09;
-        vis.body.rotation.z = swing * 0.05;
-      } else if (e.type === 'inquisitor' || e.isBoss) {
-        vis.body.position.y = isFrozen ? 0 : Math.abs(swing) * 0.07;
-        vis.body.rotation.z = swing * 0.04;
-        if (vis.parts.halo) {
-          vis.parts.halo.rotation.z += dt * 1.4;
-        }
-        if (vis.parts.banner) {
-          vis.parts.banner.rotation.z = Math.sin(time * 3.8 + e.id) * 0.1;
-        }
-        if (vis.auraMat) {
-          vis.auraMat.uniforms.uTime.value = time;
-          vis.auraMat.uniforms.uSilenced.value = e.stunTimer > 0 ? 1.0 : 0.0;
-        }
-      } else {
-        // Witch Hunter eerie glide + swinging censer
-        vis.body.position.y = Math.sin(p) * 0.04 + 0.04;
-        if (vis.parts.censer) {
-          vis.parts.censer.rotation.z = Math.sin(time * 5 + e.id) * 0.38;
-        }
-        if (vis.auraMat) {
-          vis.auraMat.uniforms.uTime.value = time;
-          vis.auraMat.uniforms.uSilenced.value = e.mistSilenced || e.stunTimer > 0 ? 1.0 : 0.0;
+    } else {
+      if (this.stagedRoot.visible) {
+        this.stagedRoot.visible = false;
+        if (this.prevPhase === 'interwave' && state.phase === 'wave') {
+          // Staged formations break ranks and surge into the active wave spawn.
+          this.vfx.dustBurst(this.map.stagingAnchor.x, this.map.stagingAnchor.z, 1.4, false);
         }
       }
-
-      // Status feedback rings
-      vis.stunRing.visible = e.stunTimer > 0;
-      if (e.stunTimer > 0) {
-        vis.stunRing.rotation.z += dt * 5.0;
-        vis.stunRing.scale.setScalar(1 + Math.sin(time * 12) * 0.1);
-      }
-
-      vis.shredRing.visible = e.armorShredTimer > 0;
-      if (e.armorShredTimer > 0) {
-        vis.shredRing.rotation.z -= dt * 2.2;
-      }
-
-      const showSilence = e.mistSilenced && (e.type === 'witch_hunter' || e.type === 'arbalest');
-      vis.silenceRing.visible = showSilence;
-      if (showSilence) {
-        vis.silenceRing.rotation.z += dt * 3.0;
-      }
-
-      // Hit Flash override (80ms solid HDR white) + non-accumulating recoil flinch
-      const flashVal = e.hitFlashTimer > 0 ? Math.min(1, e.hitFlashTimer / 0.06) : 0;
-      const basePitch = e.type === 'torchbearer' && !isFrozen ? 0.16 : 0;
-      vis.body.rotation.x = basePitch - flashVal * 0.2;
-      for (const fm of vis.flashMaterials) {
-        setMaterialHitFlash(fm, flashVal);
-      }
-
-      // Boss HP bar is always visible; regular enemies show when damaged
-      const ratio = Math.max(0, Math.min(1, e.hp / e.maxHp));
-      if (e.isBoss || ratio < 0.995) {
-        vis.hpBarBg.visible = true;
-        vis.hpBarBg.quaternion.copy(camera.quaternion);
-        vis.hpBarFill.scale.x = Math.max(0.01, ratio);
-        vis.hpBarFill.position.x = -(1 - ratio) * (vis.hpFillWidth * 0.5);
-      } else {
-        vis.hpBarBg.visible = false;
-      }
-    }
-
-    for (const [id, vis] of this.enemyVisuals.entries()) {
-      if (!activeIds.has(id)) {
-        this.root.remove(vis.group);
-        for (const fm of vis.flashMaterials) fm.dispose();
-        if (vis.auraMat) vis.auraMat.dispose();
-        this.enemyVisuals.delete(id);
-      }
+      void emitters;
     }
   }
 
-  private syncProjectiles(projectiles: ProjectileEntity[], time: number): void {
-    const activeIds = new Set<number>();
+  /* ================================================================ */
+  /* Event hooks                                                       */
+  /* ================================================================ */
 
-    for (const p of projectiles) {
-      activeIds.add(p.id);
-      let mesh = this.projVisuals.get(p.id);
-      if (!mesh) {
-        if (p.kind === 'bat') {
-          mesh = this.factory.createMiniBat();
-        } else if (p.kind === 'soul_skull') {
-          const optFactory = this.factory as MeshFactory & { createSoulSkull?: () => THREE.Object3D };
-          mesh = optFactory.createSoulSkull
-            ? optFactory.createSoulSkull()
-            : new THREE.Mesh(this.skullFallbackGeo, this.soulSkullMat);
-        } else if (p.kind === 'arbalest_bolt') {
-          mesh = new THREE.Mesh(this.silverBoltGeo, this.silverBoltMat);
-        } else if (p.kind === 'impale_lance') {
-          mesh = new THREE.Mesh(this.lanceGeo, this.factory.mats.crimsonImpaleGlow);
-        } else if (p.kind === 'cauldron_lob') {
-          const isTar = p.slowAmount > 0;
-          mesh = new THREE.Mesh(
-            this.globGeo,
-            isTar ? this.factory.mats.violetGlow : this.factory.mats.torchGlow
-          );
-        } else {
-          mesh = new THREE.Mesh(this.boltGeo, this.factory.mats.crimsonGlow);
-        }
-        mesh.userData.skipOutline = true;
-        this.root.add(mesh);
-        this.projVisuals.set(p.id, mesh);
-      }
-
-      mesh.position.set(p.x, p.y, p.z);
-      if (p.kind === 'impale_lance' || p.kind === 'bat') {
-        mesh.lookAt(p.targetX, 0.65, p.targetZ);
-        if (p.kind === 'bat') {
-          mesh.position.y += Math.sin(time * 28 + p.id) * 0.1;
-          const flap = Math.sin(time * 32 + p.id * 1.7) * 0.72;
-          const lw = mesh.getObjectByName('leftWing');
-          const rw = mesh.getObjectByName('rightWing');
-          if (lw) lw.rotation.z = flap;
-          if (rw) rw.rotation.z = -flap;
-          this.vfx.spawnTrailDot(p.x, p.y, p.z, 'crimson', 0.65);
-        } else {
-          this.vfx.spawnTrailDot(p.x, p.y, p.z, 'white', 0.9);
-        }
-      } else if (p.kind === 'soul_skull') {
-        mesh.lookAt(p.targetX, 0.7, p.targetZ);
-        mesh.position.y += Math.sin(time * 16 + p.id) * 0.12;
-        mesh.rotation.z = Math.sin(time * 10 + p.id) * 0.25;
-        this.vfx.spawnTrailDot(p.x, p.y, p.z, 'teal', 0.95);
-      } else if (p.kind === 'arbalest_bolt') {
-        mesh.lookAt(p.targetX, 2.05, p.targetZ);
-        this.vfx.spawnTrailDot(p.x, p.y, p.z, 'cyan', 0.72);
-      } else if (p.kind === 'cauldron_lob') {
-        mesh.rotation.y += 0.28;
-        this.vfx.spawnTrailDot(p.x, p.y, p.z, p.slowAmount > 0 ? 'violet' : 'orange', 0.85);
-      } else {
-        mesh.rotation.y += 0.25;
-        this.vfx.spawnTrailDot(p.x, p.y, p.z, 'crimson', 0.62);
-      }
-    }
-
-    for (const [id, mesh] of this.projVisuals.entries()) {
-      if (!activeIds.has(id)) {
-        this.root.remove(mesh);
-        this.projVisuals.delete(id);
-      }
-    }
+  gateImpact(): void {
+    this.staticMap.gate.impact();
   }
 
-  private syncStaging(state: GameState, map: MapDefinition, time: number): void {
-    const key =
-      state.phase === 'prep' || state.phase === 'title'
-        ? state.stagingUnits.map((s) => `${s.type}`).join(',') + `_w${state.waveNumber}`
-        : '';
+  /* ================================================================ */
+  /* Disposal                                                          */
+  /* ================================================================ */
 
-    if (key !== this.lastStagingKey) {
-      this.lastStagingKey = key;
-      while (this.stagingGroup.children.length > 0) {
-        this.stagingGroup.remove(this.stagingGroup.children[0]);
-      }
+  dispose(): void {
+    // Remove scene-level objects owned by views
+    for (const [, rec] of this.towerRecords) this.scene.remove(rec.view.group);
+    for (const [, rec] of this.civicRecords) this.scene.remove(rec.group);
+    for (const [, v] of this.enemyViews) this.scene.remove(v.group);
+    for (const f of this.stagedFigures) this.scene.remove(f.view.group);
+    for (const a of this.demoActors) this.scene.remove(a.view.group);
+    for (const r of this.demoTowerRecords) this.scene.remove(r.view.group);
+    for (const c of this.demoCivics) this.scene.remove(c.group);
+    this.scene.remove(this.stagedRoot);
+    this.scene.remove(this.staticMap.group);
+    this.towerRecords.clear();
+    this.civicRecords.clear();
+    this.enemyViews.clear();
+    this.stagedFigures = [];
+    this.stagedSignature = '';
+    this.demoActors = [];
+    this.demoTowerRecords = [];
+    this.demoCivics = [];
+    this.demoBeamTowers = [];
+    this.demoBeamEnemies = [];
+    this.demoEclipseBeam = null;
+    this.demoPrismBeam = null;
+    this.demoTesla = null;
+    this.showcaseCastle = null;
+    this.showcaseTesla = null;
+    this.propEmitters = [];
+    this.campEmitters = [];
+    this.cottageEmitterSpecs = [];
 
-      if (key !== '') {
-        this.stagingGroup.position.set(map.stagingAnchor.x, 0, map.stagingAnchor.z);
-        this.stagingGroup.rotation.y = map.stagingAnchor.rotationY;
-
-        for (const unit of state.stagingUnits) {
-          const e = this.factory.createEnemy(unit.type, unit.variant ?? 0);
-          // Hide huge holy aura rings on staging units so camp stays crisp
-          if (e.parts.aura) e.parts.aura.visible = false;
-          e.group.position.set(unit.offsetX, 0, unit.offsetZ);
-          e.group.scale.setScalar(unit.type === 'inquisitor' ? 0.96 : 0.86);
-          e.group.rotation.y = Math.PI * 0.5;
-          e.group.userData.phase = unit.phase;
-          this.stagingGroup.add(e.group);
-        }
-      }
-    }
-
-    // Subtle idle breathing bob
-    for (const child of this.stagingGroup.children) {
-      const ph = (child.userData.phase as number) || 0;
-      child.position.y = Math.sin(time * 2.4 + ph) * 0.03;
-    }
-  }
-
-  public clearAll(): void {
-    for (const vis of this.enemyVisuals.values()) {
-      this.root.remove(vis.group);
-      for (const fm of vis.flashMaterials) fm.dispose();
-      if (vis.auraMat) vis.auraMat.dispose();
-    }
-    this.enemyVisuals.clear();
-
-    for (const vis of this.towerVisuals.values()) {
-      this.root.remove(vis.group);
-    }
-    this.towerVisuals.clear();
-
-    for (const mesh of this.projVisuals.values()) {
-      this.root.remove(mesh);
-    }
-    this.projVisuals.clear();
-
-    while (this.stagingGroup.children.length > 0) {
-      this.stagingGroup.remove(this.stagingGroup.children[0]);
-    }
-    this.lastStagingKey = '';
-    this.villageLevels.clear();
-    this.lastWarcampStage = 1;
-  }
-
-  public dispose(): void {
-    this.clearAll();
-    this.scene.remove(this.root);
-    this.hpBgGeo.dispose();
-    this.hpFillGeo.dispose();
-    this.bossHpBgGeo.dispose();
-    this.bossHpTrimGeo.dispose();
-    this.bossHpFillGeo.dispose();
-    this.hpBgMat.dispose();
-    this.hpFillMat.dispose();
-    this.bossHpTrimMat.dispose();
-    this.bossHpFillMat.dispose();
-    this.statusRingGeo.dispose();
-    this.shredRingGeo.dispose();
-    this.suppressRingGeo.dispose();
-    this.stunRingMat.dispose();
-    this.shredRingMat.dispose();
-    this.silenceRingMat.dispose();
-    this.suppressMat.dispose();
-    this.boltGeo.dispose();
-    this.lanceGeo.dispose();
-    this.silverBoltGeo.dispose();
-    this.globGeo.dispose();
-    this.skullFallbackGeo.dispose();
-    this.silverBoltMat.dispose();
-    this.soulSkullMat.dispose();
+    this.vfx.dispose();
+    this.lights.dispose();
+    this.kit.dispose();
   }
 }

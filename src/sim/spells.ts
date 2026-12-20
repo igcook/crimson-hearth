@@ -1,215 +1,245 @@
-import { SPELL_DEFS } from '../data/balance';
+import {
+  SPELLS,
+  SPELL_METEOR,
+  SPELL_ORDER,
+  getCivicPerks,
+  spellCooldownFor,
+} from '../data/balance';
+import { hvToWorld, worldToHv } from '../data/maps';
 import type { GameState, SpellId } from '../types';
-import { addBlood, getSpellCooldownMultiplier, getSpellPowerMultiplier } from './gameState';
-import type { MapPathing } from './pathing';
+import { applyDamage, executeEnemy } from './combat';
+import { getMapLanes, nearestLanePoint } from './pathing';
+import {
+  bloodMoonDurationFor,
+  flockDpsFor,
+  flockDurationFor,
+  flockRadiusFor,
+  flockSlowFor,
+  meteorBurnDpsFor,
+  meteorDamageFor,
+  meteorRadiusFor,
+  meteorStunFor,
+  mistDurationFor,
+  mistRadiusFor,
+  novaBurnDpsFor,
+  novaDamageFor,
+  novaRadiusFor,
+  novaStunFor,
+  pactBloodFor,
+  swoopDamageFor,
+  swoopHalfLengthFor,
+  swoopHalfWidthFor,
+  swoopThresholdFor,
+  veilDurationFor,
+} from './spellScaling';
 
-export function updateSpells(state: GameState, dt: number): void {
-  const mult = getSpellCooldownMultiplier(state);
-  for (const id of Object.keys(state.spells) as SpellId[]) {
+/** Recompute effective cooldown maxima from the Village Belfry civic perk + Codex spell haste. */
+export function refreshSpellCooldownMaxes(state: GameState): void {
+  const cdr = getCivicPerks(state.buildings).spellCooldownReduction + (state.meta.spellHaste ?? 0);
+  for (const id of SPELL_ORDER) {
     const s = state.spells[id];
-    s.maxCooldown = SPELL_DEFS[id].cooldown * mult;
-    if (s.cooldownRemaining > 0) {
-      s.cooldownRemaining = Math.max(0, s.cooldownRemaining - dt);
+    if (!s) continue;
+    const oldMax = s.cooldownMax;
+    s.cooldownMax = spellCooldownFor(id, cdr);
+    // Preserve proportional progress on an active cooldown when the max shrinks.
+    if (s.cooldown > 0 && oldMax > 0) {
+      s.cooldown = Math.min(s.cooldown * (s.cooldownMax / oldMax), s.cooldownMax);
     }
   }
 }
 
-export function canCastSpell(state: GameState, id: SpellId): boolean {
-  if (state.phase !== 'prep' && state.phase !== 'wave') return false;
-  return state.spells[id].cooldownRemaining <= 0.001;
-}
-
-export function castSpell(
-  state: GameState,
-  pathing: MapPathing,
-  id: SpellId,
-  x: number,
-  z: number
-): boolean {
-  if (!canCastSpell(state, id)) return false;
-
-  const def = SPELL_DEFS[id];
-  const cdMult = getSpellCooldownMultiplier(state);
-  const spellPower = getSpellPowerMultiplier(state);
-  state.spells[id].maxCooldown = def.cooldown * cdMult;
-  state.spells[id].cooldownRemaining = state.spells[id].maxCooldown;
-  state.stats.spellsCast += 1;
-
-  if (id === 'blood_mist') {
-    state.groundZones.push({
-      id: state.nextEntityId++,
-      kind: 'blood_mist',
-      x,
-      z,
-      radius: def.radius,
-      elapsed: 0,
-      duration: def.duration,
-      dps: 0,
-      slowAmount: def.slowAmount ?? 0.55,
-      silencesAura: true,
-      tickAccum: 0,
-      done: false,
-    });
-    state.events.push({
-      type: 'spell_cast',
-      kind: 'blood_mist',
-      x,
-      z,
-      radius: def.radius,
-    });
-    return true;
-  }
-
-  if (id === 'blood_eclipse') {
-    const meteorCount = def.meteorCount ?? 9;
-    const interval = def.duration / Math.max(1, meteorCount);
-    state.groundZones.push({
-      id: state.nextEntityId++,
-      kind: 'blood_eclipse',
-      x,
-      z,
-      radius: def.radius,
-      elapsed: 0,
-      duration: def.duration + 0.25,
-      dps: 0,
-      slowAmount: 0,
-      silencesAura: false,
-      tickAccum: Math.max(0, interval - 0.08),
-      meteorsLeft: meteorCount,
-      meteorInterval: interval,
-      meteorDamage: (def.damage ?? 78) * spellPower,
-      done: false,
-    });
-    state.events.push({
-      type: 'spell_cast',
-      kind: 'blood_eclipse',
-      x,
-      z,
-      radius: def.radius,
-    });
-    return true;
-  }
-
-  if (id === 'coven_verdict') {
-    const radius = def.radius;
-    const rSq = radius * radius;
-    const damage = (def.damage ?? 135) * spellPower;
-    const stunDur = def.stunDuration ?? 2.2;
-    const shredAmt = def.armorShred ?? 8;
-    const bloodPerHit = def.bloodPerHit ?? 4;
-    let bloodHits = 0;
-
-    state.events.push({
-      type: 'verdict_nova',
-      x,
-      z,
-      radius,
-    });
-    state.events.push({
-      type: 'spell_cast',
-      kind: 'coven_verdict',
-      x,
-      z,
-      radius,
-    });
-
-    for (const enemy of state.enemies) {
-      if (enemy.dead || enemy.reachedGate) continue;
-      const dx = enemy.x - x;
-      const dz = enemy.z - z;
-      if (dx * dx + dz * dz <= rSq) {
-        const amplified = damage * (1 + enemy.curseDamageAmp);
-        enemy.hp -= amplified;
-        enemy.hitFlashTimer = 0.12;
-        enemy.stunTimer = Math.max(enemy.stunTimer, stunDur);
-        enemy.armorShredAmount = Math.max(enemy.armorShredTimer > 0 ? enemy.armorShredAmount : 0, shredAmt);
-        enemy.armorShredTimer = Math.max(enemy.armorShredTimer, 5.0);
-        enemy.armor = Math.max(0, enemy.baseArmor - enemy.armorShredAmount);
-        state.stats.damageDealt += amplified;
-
-        state.events.push({
-          type: 'enemy_hit',
-          x: enemy.x,
-          z: enemy.z,
-          amount: Math.round(amplified),
-          color: '#ffd66b',
-        });
-
-        if (bloodHits < 10) {
-          bloodHits += 1;
-        }
-
-        if (enemy.hp <= 0) {
-          enemy.dead = true;
-        }
+/** Tick every spell cooldown; emits `spellReady` when a spell comes off cooldown. */
+export function updateSpells(state: GameState, dt: number): void {
+  for (const id of SPELL_ORDER) {
+    const s = state.spells[id];
+    if (!s) continue;
+    if (s.cooldown > 0) {
+      s.cooldown -= dt;
+      if (s.cooldown <= 0) {
+        s.cooldown = 0;
+        state.events.push({ type: 'spellReady', spell: id });
       }
     }
+  }
+}
 
-    if (bloodHits > 0) {
-      const drained = bloodHits * bloodPerHit;
-      addBlood(state, drained, x, z, `VERDICT +${drained}`);
-    }
+export function canCastSpell(state: GameState, spell: SpellId): boolean {
+  if (state.phase === 'defeat' || state.phase === 'victory') return false;
+  const s = state.spells[spell];
+  return !!s && s.cooldown <= 0;
+}
+
+export function spellDeniedReason(state: GameState, spell: SpellId): string {
+  if (state.phase === 'defeat' || state.phase === 'victory') return 'The battle is over.';
+  const s = state.spells[spell];
+  if (!s) return 'Unknown spell.';
+  if (s.cooldown > 0) return `${SPELLS[spell].name} is on cooldown (${s.cooldown.toFixed(1)}s).`;
+  return '';
+}
+
+/** Clamp a target point into the playable hv rectangle. */
+function clampToMap(state: GameState, x: number, z: number): [number, number] {
+  const b = state.map.hvBounds;
+  const [h, v] = worldToHv(x, z);
+  const hc = Math.min(Math.max(h, b.minH + 0.4), b.maxH - 0.4);
+  const vc = Math.min(Math.max(v, b.minV + 0.4), b.maxV - 0.4);
+  return hvToWorld(hc, vc);
+}
+
+/**
+ * Cast an active spell at a ground point (or globally for pact / veil / bloodmoon).
+ * Returns true on success. Calls spend the cooldown immediately and push a `spellCast` event.
+ */
+export function tryCastSpell(state: GameState, spell: SpellId, x: number, z: number): boolean {
+  const s = state.spells[spell];
+  if (!s) {
+    state.events.push({ type: 'spellDenied', spell, reason: 'Unknown spell.' });
+    return false;
+  }
+  if (state.phase === 'defeat' || state.phase === 'victory') {
+    state.events.push({ type: 'spellDenied', spell, reason: 'The battle is over.' });
+    return false;
+  }
+  if (s.cooldown > 0) {
+    state.events.push({ type: 'spellDenied', spell, reason: `${SPELLS[spell].name} is on cooldown.` });
+    return false;
+  }
+  const finiteX = Number.isFinite(x) ? x : state.map.villageGateAnchor.x;
+  const finiteZ = Number.isFinite(z) ? z : state.map.villageGateAnchor.z;
+  const [cx, cz] = clampToMap(state, finiteX, finiteZ);
+  const gateX = state.map.villageGateAnchor.x;
+  const gateZ = state.map.villageGateAnchor.z;
+  s.cooldown = s.cooldownMax;
+  const sp = state.meta.spellPower ?? 0;
+  const now = state.clock;
+
+  if (spell === 'mist') {
+    const radius = mistRadiusFor(sp);
+    const duration = mistDurationFor(sp);
+    state.zones.push({
+      id: state.nextProjectileId++,
+      kind: 'mist',
+      x: cx,
+      z: cz,
+      radius,
+      remaining: duration,
+      duration,
+      dps: 0,
+    });
+    state.events.push({ type: 'spellCast', spell: 'mist', x: cx, z: cz, angle: 0 });
     return true;
   }
 
-  // Crimson Swoop: oriented tangent to nearest road
-  const tangent = pathing.findNearestRoadTangent(x, z);
-  const angle = tangent.angle;
-  const cos = Math.cos(angle);
-  const sin = Math.sin(angle);
-  const halfLen = (def.arcLength ?? 6.2) * 0.5;
-  const halfWid = (def.arcWidth ?? 3.0) * 0.5;
-  const damage = (def.damage ?? 110) * spellPower;
-  const execThreshold = def.executeThreshold ?? 0.18;
-  const execBonus = def.executeBonusBlood ?? 6;
+  if (spell === 'flock') {
+    const radius = flockRadiusFor(sp);
+    const duration = flockDurationFor(sp);
+    const dps = flockDpsFor(sp);
+    const slow = flockSlowFor(sp);
+    state.zones.push({
+      id: state.nextProjectileId++,
+      kind: 'flock',
+      x: cx,
+      z: cz,
+      radius,
+      remaining: duration,
+      duration,
+      dps,
+      slow,
+    });
+    state.events.push({ type: 'spellCast', spell: 'flock', x: cx, z: cz, angle: 0 });
+    return true;
+  }
 
-  state.events.push({
-    type: 'spell_cast',
-    kind: 'crimson_swoop',
-    x,
-    z,
-    angle,
-    radius: halfLen,
+  if (spell === 'nova') {
+    const radius = novaRadiusFor(sp);
+    const dmg = novaDamageFor(sp);
+    const stunDur = novaStunFor(sp);
+    const burnDps = novaBurnDpsFor(sp);
+    const burnDur = 3.0;
+    const r2 = radius * radius;
+    // Snapshot the targets first so deaths during iteration don't disturb the loop.
+    const hits = state.enemies.filter((e) => !e.dead && (e.x - cx) ** 2 + (e.z - cz) ** 2 <= r2);
+    for (const e of hits) {
+      applyDamage(state, e, dmg, { armorPiercing: true, sourceTowerId: null });
+      if (e.dead) continue;
+      if (!e.rootImmune) e.rootUntil = Math.max(e.rootUntil, now + stunDur);
+      if (e.burnUntil > now) e.burnDps = Math.max(e.burnDps, burnDps);
+      else e.burnDps = burnDps;
+      e.burnUntil = now + burnDur;
+    }
+    state.events.push({ type: 'spellCast', spell: 'nova', x: cx, z: cz, angle: 0 });
+    return true;
+  }
+
+  if (spell === 'meteor') {
+    const radius = meteorRadiusFor(sp);
+    const dmg = meteorDamageFor(sp);
+    const stunDur = meteorStunFor(sp);
+    const burnDps = meteorBurnDpsFor(sp);
+    const burnDur = SPELL_METEOR.burnDuration;
+    const r2 = radius * radius;
+    const hits = state.enemies.filter((e) => !e.dead && (e.x - cx) ** 2 + (e.z - cz) ** 2 <= r2);
+    for (const e of hits) {
+      applyDamage(state, e, dmg, { armorPiercing: true, sourceTowerId: null });
+      if (e.dead) continue;
+      if (!e.rootImmune) e.rootUntil = Math.max(e.rootUntil, now + stunDur);
+      if (e.burnUntil > now) e.burnDps = Math.max(e.burnDps, burnDps);
+      else e.burnDps = burnDps;
+      e.burnUntil = now + burnDur;
+    }
+    state.events.push({ type: 'spellCast', spell: 'meteor', x: cx, z: cz, angle: 0 });
+    return true;
+  }
+
+  if (spell === 'pact') {
+    const blood = pactBloodFor(sp, state.stats.wavesCleared);
+    state.blood += blood;
+    state.stats.bloodEarned += blood;
+    state.events.push({ type: 'spellCast', spell: 'pact', x: gateX, z: gateZ, angle: 0 });
+    state.events.push({ type: 'popup', text: `+${blood} BLOOD`, x: gateX, z: gateZ, style: 'blood' });
+    return true;
+  }
+
+  if (spell === 'veil') {
+    state.veilUntil = now + veilDurationFor(sp);
+    state.events.push({ type: 'spellCast', spell: 'veil', x: gateX, z: gateZ, angle: 0 });
+    return true;
+  }
+
+  if (spell === 'bloodmoon') {
+    state.bloodMoonUntil = now + bloodMoonDurationFor(state.meta.bloodMoonDuration ?? 0);
+    state.events.push({ type: 'spellCast', spell: 'bloodmoon', x: cx, z: cz, angle: 0 });
+    return true;
+  }
+
+  // Crimson Swoop: align the crescent tangent to the nearest road segment.
+  const lanes = getMapLanes(state.map);
+  const nearest = nearestLanePoint(lanes, cx, cz);
+  const angle = nearest.angle;
+  const halfLen = swoopHalfLengthFor(sp);
+  const halfWid = swoopHalfWidthFor(sp);
+  const dmg = swoopDamageFor(sp);
+  const threshold = swoopThresholdFor(state.meta.executeThreshold ?? 0);
+  const sinA = Math.sin(angle);
+  const cosA = Math.cos(angle);
+  const hits = state.enemies.filter((e) => {
+    if (e.dead) return false;
+    const dx = e.x - cx;
+    const dz = e.z - cz;
+    const fwd = dx * sinA + dz * cosA; // along the arc's +Z axis
+    const side = dx * cosA - dz * sinA; // along local +X
+    const nx = fwd / halfLen;
+    const nz = side / halfWid;
+    return nx * nx + nz * nz <= 1;
   });
-
-  for (const enemy of state.enemies) {
-    if (enemy.dead || enemy.reachedGate) continue;
-    const dx = enemy.x - x;
-    const dz = enemy.z - z;
-    // Transform into oriented rectangle space
-    const localAlong = dx * cos + dz * sin;
-    const localAcross = -dx * sin + dz * cos;
-    if (Math.abs(localAlong) <= halfLen + 0.45 && Math.abs(localAcross) <= halfWid + 0.45) {
-      const amplified = damage * (1 + enemy.curseDamageAmp);
-      enemy.hp -= amplified;
-      enemy.hitFlashTimer = 0.09;
-      state.stats.damageDealt += amplified;
-      state.events.push({
-        type: 'enemy_hit',
-        x: enemy.x,
-        z: enemy.z,
-        amount: Math.round(amplified),
-        color: '#ff1e42',
-      });
-
-      if (enemy.hp <= 0) {
-        // Leave normal kill accounting & blood reward to cleanupEnemies so kills aren't double-counted
-        enemy.dead = true;
-      } else if (enemy.hp / enemy.maxHp <= execThreshold) {
-        enemy.hp = 0;
-        enemy.dead = true;
-        state.stats.executions += 1;
-        addBlood(state, execBonus, enemy.x, enemy.z, `EXEC +${execBonus}`);
-        state.events.push({
-          type: 'enemy_executed',
-          x: enemy.x,
-          z: enemy.z,
-          label: 'EXECUTE!',
-          amount: execBonus,
-        });
-      }
+  for (const e of hits) {
+    if (e.dead) continue;
+    applyDamage(state, e, dmg, { armorPiercing: true, sourceTowerId: null });
+    if (!e.dead && e.hp / e.maxHp < threshold) {
+      executeEnemy(state, e, null);
     }
   }
 
+  state.events.push({ type: 'spellCast', spell: 'swoop', x: cx, z: cz, angle });
   return true;
 }
